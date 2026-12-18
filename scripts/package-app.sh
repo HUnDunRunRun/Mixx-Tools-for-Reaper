@@ -18,6 +18,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/ReaperPrep"
 cp "$ROOT/Sources/ReaperPrepApp/Resources/reaper_bridge.lua" "$APP/Contents/Resources/reaper_bridge.lua"
 cp "$ROOT/Sources/ReaperPrepApp/Resources/AppIcon.png" "$APP/Contents/Resources/AppIcon.png"
+cp "$ROOT/Sources/ReaperPrepApp/Resources/ThirdPartyNotices.txt" "$APP/Contents/Resources/ThirdPartyNotices.txt"
 ICONSET="$STAGE_DIR/AppIcon.iconset"
 mkdir -p "$ICONSET"
 ICON_PNG="$ROOT/Sources/ReaperPrepApp/Resources/AppIcon.png"
@@ -42,8 +43,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDisplayName</key><string>Mixx Tools for Reaper</string>
   <key>CFBundleIconFile</key><string>AppIcon.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.26.0</string>
-  <key>CFBundleVersion</key><string>0.26.0</string>
+  <key>CFBundleShortVersionString</key><string>0.44.0</string>
+  <key>CFBundleVersion</key><string>0.44.0</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSHighResolutionCapable</key><true/>

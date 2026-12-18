@@ -27,7 +27,6 @@ struct StatusMenuSnapshot: Equatable {
     var reaperRedoDescription = ""
     var isReaperOperationBusy = false
     var recentProjects: [StatusMenuRecentProject] = []
-    var showTrackManager = false
     var darkMode = true
     var hasModalPanel = false
     var isProjectBusy = false
@@ -46,7 +45,6 @@ enum StatusMenuCommand: Equatable {
     case reaperRedo
     case refreshReaperState
     case showHelp
-    case selectWorkspace(trackManager: Bool)
     case selectAppearance(dark: Bool)
     case quit
 }
@@ -138,18 +136,6 @@ enum StatusMenuContentBuilder {
             isEnabled: !snapshot.hasModalPanel,
             items: reaperOperationSubmenu(from: snapshot)
         ))
-        elements.append(.submenu(title: "工作区", isEnabled: true, items: [
-            .item(StatusMenuMenuItem(
-                title: "素材整理",
-                command: .selectWorkspace(trackManager: false),
-                isChecked: !snapshot.showTrackManager
-            )),
-            .item(StatusMenuMenuItem(
-                title: "轨道管理",
-                command: .selectWorkspace(trackManager: true),
-                isChecked: snapshot.showTrackManager
-            ))
-        ]))
         elements.append(.submenu(title: "外观", isEnabled: true, items: [
             .item(StatusMenuMenuItem(
                 title: "深色",

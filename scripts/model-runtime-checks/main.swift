@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 var failures = 0
 func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
@@ -69,7 +70,7 @@ Task { @MainActor in
         "MixxTools.audioTagRules", "MixxTools.fxChainPresets",
         "MixxTools.operationSnapshots", "MixxTools.tagAssignmentHistory",
         "MixxTools.favoritePlugins", "MixxTools.recentPlugins",
-        "MixxTools.recentProjects"
+        "MixxTools.recentProjects", "MixxTools.batchRenamePresets"
     ]
     let backup = Dictionary(uniqueKeysWithValues: persistenceKeys.map { ($0, defaults.object(forKey: $0)) })
     func restorePersistence() {
@@ -97,6 +98,27 @@ Task { @MainActor in
     check("overhead auto tag", tag("01OH L.wav") == "OVERHEAD MIX", tag("01OH L.wav"))
     check("conga unassigned without PERC", tag("Conga.wav") == "UNCATEGORIZED", tag("Conga.wav"))
     check("drum loop unassigned without DRUM", tag("Drum Loop.wav") == "UNCATEGORIZED", tag("Drum Loop.wav"))
+
+    // Confidence is derived only for assets still owned by automatic matching.
+    if let kickAuto = model.assets.first(where: { $0.filename == "Kick In.wav" }),
+       let vocalAuto = model.assets.first(where: { $0.filename == "Vocal Lead.wav" }),
+       let congaAuto = model.assets.first(where: { $0.filename == "Conga.wav" }) {
+        check("auto match high confidence", model.autoMatchResult(for: kickAuto)?.confidence == .high,
+              "\(String(describing: model.autoMatchResult(for: kickAuto)?.confidence))")
+        check("auto match medium confidence", model.autoMatchResult(for: vocalAuto)?.confidence == .medium,
+              "\(String(describing: model.autoMatchResult(for: vocalAuto)?.confidence))")
+        check("unassigned has no confidence", model.autoMatchResult(for: congaAuto) == nil)
+    } else {
+        check("auto match test assets present", false)
+    }
+    var manualAsset = makeAsset("Kick In.wav")
+    manualAsset.tag = "BASS MIX"
+    manualAsset.isAutoTagged = false
+    check("manual tag has no confidence", model.autoMatchResult(for: manualAsset) == nil)
+    var staleAutoAsset = makeAsset("Kick In.wav")
+    staleAutoAsset.tag = "BASS MIX"
+    staleAutoAsset.isAutoTagged = true
+    check("stale automatic tag has no confidence", model.autoMatchResult(for: staleAutoAsset) == nil)
 
     let addResult = model.addGroups(["PERC MIX", "DRUM MIX", "perc mix", "NOPE"])
     check("batch add groups", addResult.added == 2 && addResult.skipped.count == 2, "\(addResult)")
@@ -181,6 +203,9 @@ Task { @MainActor in
     check("duplicate tag rule updates in place", model.audioTagRules.count == ruleCount)
     check("duplicate tag rule keeps latest group",
           model.audioTagRules.first(where: { $0.keyword.caseInsensitiveCompare("ROOM") == .orderedSame })?.group == "FXS MIX")
+    check("rule match exposes rule confidence",
+          model.autoMatchResult(for: "Room Take.wav")?.confidence == .rule
+          && model.autoMatchResult(for: "Room Take.wav")?.groupID == "FXS MIX")
 
     // Batch deletion only changes the app list; it never touches disk or REAPER.
     model.assets = [makeAsset("del-a.wav"), makeAsset("del-b.wav"), makeAsset("del-c.wav")]
@@ -255,13 +280,13 @@ Task { @MainActor in
 
     // Pure status-menu content: ordering, status, enabled rules, recents and submenus.
     var menuSnapshot = StatusMenuSnapshot()
-    menuSnapshot.version = "0.26.0"
+    menuSnapshot.version = "0.44.0"
     menuSnapshot.projectName = "Demo"
     menuSnapshot.projectDirty = true
     menuSnapshot.reaper = .connected
     let menuElements = StatusMenuContentBuilder.build(from: menuSnapshot)
     if let first = menuElements.first, case let .header(title, version) = first {
-        check("status menu header", title == "Mixx Tools for Reaper" && version == "0.26.0")
+        check("status menu header", title == "Mixx Tools for Reaper" && version == "0.44.0")
     } else {
         check("status menu header", false)
     }
@@ -292,8 +317,8 @@ Task { @MainActor in
             && menuItem(modalElements, .openConnectionSetup)?.isEnabled == false
             && menuItem(modalElements, .showHelp)?.isEnabled == false
             && submenu(modalElements, title: "工程")?.isEnabled == false)
-    check("status menu workspace stays available with modal",
-          submenu(modalElements, title: "工作区")?.isEnabled == true
+    check("status menu removes workspace and keeps appearance with modal",
+          submenu(modalElements, title: "工作区") == nil
             && submenu(modalElements, title: "外观")?.isEnabled == true)
 
     var restartSnapshot = menuSnapshot
@@ -361,16 +386,14 @@ Task { @MainActor in
             && menuItem(disconnectedOperationElements, .reaperRedo)?.isEnabled == false
             && menuItem(disconnectedOperationElements, .refreshReaperState)?.isEnabled == true)
 
-    var workspaceSnapshot = menuSnapshot
-    workspaceSnapshot.showTrackManager = true
-    workspaceSnapshot.darkMode = false
-    let workspaceElements = StatusMenuContentBuilder.build(from: workspaceSnapshot)
-    check("status menu workspace checkmarks",
-          menuItem(workspaceElements, .selectWorkspace(trackManager: true))?.isChecked == true
-            && menuItem(workspaceElements, .selectWorkspace(trackManager: false))?.isChecked == false)
+    var appearanceSnapshot = menuSnapshot
+    appearanceSnapshot.darkMode = false
+    let appearanceElements = StatusMenuContentBuilder.build(from: appearanceSnapshot)
+    check("status menu removes workspace submenu",
+          submenu(appearanceElements, title: "工作区") == nil)
     check("status menu appearance checkmarks",
-          menuItem(workspaceElements, .selectAppearance(dark: false))?.isChecked == true
-            && menuItem(workspaceElements, .selectAppearance(dark: true))?.isChecked == false)
+          menuItem(appearanceElements, .selectAppearance(dark: false))?.isChecked == true
+            && menuItem(appearanceElements, .selectAppearance(dark: true))?.isChecked == false)
 
     // 素材整理 is the fixed home page: a legacy persisted workspace must not win at launch,
     // and switching workspaces must not restore the previous page on the next launch.
@@ -411,7 +434,7 @@ Task { @MainActor in
             && menuItem(emptyRecentElements, .clearRecentProjects)?.isEnabled == false)
 
     var startupSnapshot = StatusMenuSnapshot()
-    startupSnapshot.version = "0.26.0"
+    startupSnapshot.version = "0.44.0"
     startupSnapshot.isModelAvailable = false
     let startupElements = StatusMenuContentBuilder.build(from: startupSnapshot)
     check("status menu startup state",
@@ -523,9 +546,14 @@ Task { @MainActor in
 
     // Protocol 7 track/FX/selection commands.
     check("remove FX command encoding",
-          ReaperTrackCommand.removeFX(guid: "guid", index: 2).encoded() == "REMOVE_FX\tguid\t2")
+          ReaperTrackCommand.removeFX(guid: "guid", index: 2, expectedName: "FX B").encoded()
+            == "REMOVE_FX\tguid\t2\tFX B")
     check("bypass FX command encoding",
-          ReaperTrackCommand.setFXEnabled(guid: "guid", index: 1, enabled: false).encoded() == "SET_FX_ENABLED\tguid\t1\t0")
+          ReaperTrackCommand.setFXEnabled(guid: "guid", index: 1, enabled: false, expectedName: "FX A").encoded()
+            == "SET_FX_ENABLED\tguid\t1\t0\tFX A")
+    check("move FX command encoding",
+          ReaperTrackCommand.moveFX(guid: "guid", from: 1, to: 2, expectedName: "FX A").encoded()
+            == "MOVE_FX\tguid\t1\t2\tFX A")
     check("select track command encoding",
           ReaperTrackCommand.selectTrack(guid: "guid").encoded() == "SELECT_TRACK\tguid")
     check("insert track command encoding",
@@ -540,6 +568,88 @@ Task { @MainActor in
     check("redo command encoding", ReaperTrackCommand.redo.encoded() == "REDO")
     check("clear sends command encoding",
           ReaperTrackCommand.clearSends(guid: "guid").encoded() == "CLEAR_SENDS\tguid")
+    check("set send command encoding",
+          ReaperTrackCommand.setSend(guid: "guid", destinationGUID: "dest", index: 2,
+                                     volumeLinear: 0.5, muted: true, mode: 3, mono: true, pan: -0.25).encoded()
+            == "SET_SEND\tguid\tdest\t2\t0.5\t1\t3\t1\t-0.25")
+    check("remove send command encoding",
+          ReaperTrackCommand.removeSend(guid: "guid", destinationGUID: "dest", index: 2).encoded()
+            == "REMOVE_SEND\tguid\tdest\t2")
+    let sendSnapshot = SessionModel.TrackSendSnapshot(
+        index: 0, destinationGUID: "dest", volumeLinear: 0.5,
+        isMuted: false, mode: 3, isMono: true, pan: -0.25
+    )
+    check("send snapshot gain", abs(sendSnapshot.gainDB + 6.0206) < 0.001, "\(sendSnapshot.gainDB)")
+    check("send snapshot pan", sendSnapshot.pan == -0.25)
+    let parsedSend = SessionModel.trackSendSnapshot(
+        from: ["SEND", "src", "dest", "2", "0.5", "1", "3", "1", "-0.25"]
+    )
+    check("send state parser reads pan",
+          parsedSend?.sourceGUID == "src"
+            && parsedSend?.send.index == 2
+            && parsedSend?.send.mode == 3
+            && parsedSend?.send.isMono == true
+            && parsedSend?.send.pan == -0.25)
+    check("send state parser rejects protocol 12 rows",
+          SessionModel.trackSendSnapshot(
+            from: ["SEND", "src", "dest", "2", "0.5", "1", "3", "1"]
+          ) == nil)
+    check("send snapshot mode titles",
+          sendSnapshot.modeTitle == "推子前（效果后）"
+            && SessionModel.TrackSendSnapshot(index: 0, destinationGUID: "d", volumeLinear: 1,
+                                              isMuted: false, mode: 0, isMono: false, pan: 0).modeTitle == "推子后（声像后）"
+            && SessionModel.TrackSendSnapshot(index: 0, destinationGUID: "d", volumeLinear: 1,
+                                              isMuted: false, mode: 1, isMono: false, pan: 0).modeTitle == "Pre-Fader (Pre-FX)"
+            && SessionModel.TrackSendSnapshot(index: 0, destinationGUID: "d", volumeLinear: 0,
+                                              isMuted: false, mode: 8, isMono: false, pan: 0).gainDB == -120
+            && SessionModel.TrackSendSnapshot(index: 0, destinationGUID: "d", volumeLinear: 1,
+                                              isMuted: false, mode: 8, isMono: false, pan: 0).modeTitle
+                == "Pre-Receive (media and monitoring only)")
+    check("fader gain anchors",
+          SendFaderMath.gainPosition(for: -60) == 0
+            && SendFaderMath.gainPosition(for: 24) == 1
+            && SendFaderMath.gainPosition(for: -3) == 0.55
+            && SendFaderMath.gainPosition(for: 0) == 0.63)
+    check("fader gain round trip",
+          [-60.0, -24, -12, -6, -3, 0, 6, 12, 24].allSatisfy { value in
+              abs(SendFaderMath.gainValue(at: SendFaderMath.gainPosition(for: value)) - value) < 0.001
+          })
+    check("fader gain snapping enters 0 / −3 / −6",
+          SendFaderMath.snappedGain(-2.4, travelWidth: 300, activeDetent: nil, bypassSnap: false).value == -3
+            && SendFaderMath.snappedGain(-3.4, travelWidth: 300, activeDetent: nil, bypassSnap: false).value == -3
+            && SendFaderMath.snappedGain(-5.4, travelWidth: 300, activeDetent: nil, bypassSnap: false).value == -6
+            && SendFaderMath.snappedGain(-2.3, travelWidth: 300, activeDetent: nil, bypassSnap: false).didSnap == false)
+    check("fader gain snapping hysteresis",
+          SendFaderMath.snappedGain(-2.0, travelWidth: 300, activeDetent: -3, bypassSnap: false).value == -3
+            && SendFaderMath.snappedGain(-1.5, travelWidth: 300, activeDetent: -3, bypassSnap: false).didSnap == false
+            && SendFaderMath.snappedGain(-2.4, travelWidth: 300, activeDetent: nil, bypassSnap: true).didSnap == false)
+    check("fader pan snapping and bypass",
+          SendFaderMath.snappedPan(0.03, travelWidth: 300, activeSnap: false, bypassSnap: false).value == 0
+            && SendFaderMath.snappedPan(0.05, travelWidth: 300, activeSnap: false, bypassSnap: false).didSnap == false
+            && SendFaderMath.snappedPan(0.05, travelWidth: 300, activeSnap: true, bypassSnap: false).value == 0
+            && SendFaderMath.snappedPan(0.07, travelWidth: 300, activeSnap: true, bypassSnap: false).didSnap == false
+            && SendFaderMath.snappedPan(0.03, travelWidth: 300, activeSnap: false, bypassSnap: true).didSnap == false)
+    check("fader text formatting",
+          SendFaderText.gainEdit(-60) == "−∞"
+            && SendFaderText.gainEdit(-3) == "−3.00"
+            && SendFaderText.gain(-3) == "−3.00 dB"
+            && SendFaderText.gainTick(0) == "0"
+            && SendFaderText.pan(0) == "正中"
+            && SendFaderText.pan(-0.25) == "L 25")
+    check("fader text parsing",
+          SendFaderText.parseGain("−3") == -3
+            && SendFaderText.parseGain("-∞") == -60
+            && SendFaderText.parseGain("999") == 24
+            && SendFaderText.parseGain("bad") == nil
+            && SendFaderText.parsePan("L 30") == -0.3
+            && SendFaderText.parsePan("正中") == 0
+            && SendFaderText.parsePan("-25") == -0.25
+            && SendFaderText.parsePan("r 10") == 0.1
+            && SendFaderText.parsePan("bad") == nil)
+    check("fader value rounding",
+          SendFaderMath.roundedGain(-3.004) == -3
+            && SendFaderMath.roundedPan(0.004) == 0
+            && SendFaderMath.roundedPan(0.006) == 0.01)
 
     func folderTrack(_ index: Int, _ guid: String, depth: Int, parent: String? = nil) -> SessionModel.TrackSnapshot {
         SessionModel.TrackSnapshot(
@@ -737,6 +847,151 @@ Task { @MainActor in
           batchRenameCommands.first?.encoded() == "RENAME\trename-a\tGTR 01 中文 Kick"
             && batchRenameCommands.last?.encoded() == "RENAME\trename-b\tGTR 02 English Snare Ⅱ")
 
+    // Batch rename presets are app-local, persistent and validated without
+    // requiring a current track selection.
+    let presetModel = SessionModel()
+    let presetRule = SessionModel.BatchRenameRule(
+        mode: .orderedPrefix, text: "GTR", start: 3, numberStyle: .romanUpper
+    )
+    check("rename preset saves", presetModel.saveBatchRenamePreset(name: "吉他", rule: presetRule))
+    check("rename preset lookup is case-insensitive",
+          presetModel.batchRenamePreset(named: " 吉他 ")?.rule == presetRule)
+    let presetID = presetModel.batchRenamePreset(named: "吉他")?.id
+    let updatedPresetRule = SessionModel.BatchRenameRule(mode: .prefix, text: "LEAD ")
+    check("rename preset updates in place",
+          presetModel.saveBatchRenamePreset(name: "吉他", rule: updatedPresetRule)
+            && presetModel.batchRenamePresets.count == 1
+            && presetModel.batchRenamePresets.first?.id == presetID
+            && presetModel.batchRenamePreset(named: "吉他")?.rule == updatedPresetRule)
+    check("rename preset rejects empty name",
+          !presetModel.saveBatchRenamePreset(name: "   ", rule: updatedPresetRule))
+    check("rename preset rejects invalid structure",
+          !presetModel.saveBatchRenamePreset(
+            name: "无效",
+            rule: SessionModel.BatchRenameRule(mode: .sequence, start: 0)
+          ))
+    check("rename preset structural validation is selection-independent",
+          SessionModel.BatchRenameRule(mode: .uniform, uniformName: " ")
+            .structuralValidationError() == "统一名称不能为空"
+            && SessionModel.BatchRenameRule(
+                mode: .orderedPrefix, text: "GTR", start: 2
+            ).structuralValidationError() == nil)
+    check("rename presets persist",
+          SessionModel().batchRenamePresets.first?.rule == updatedPresetRule)
+    if let storedPreset = presetModel.batchRenamePreset(named: "吉他") {
+        presetModel.deleteBatchRenamePreset(storedPreset)
+    }
+    check("rename presets delete", presetModel.batchRenamePresets.isEmpty
+          && SessionModel().batchRenamePresets.isEmpty)
+
+    // Duplicate-content detection hashes files off the main actor, reports
+    // groups, and removal stays app-local and undoable.
+    let duplicateDirectory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("reaperprep-duplicates-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: duplicateDirectory, withIntermediateDirectories: true)
+    let duplicateURL = duplicateDirectory.appendingPathComponent("same-a.bin")
+    let duplicateCopyURL = duplicateDirectory.appendingPathComponent("same-b.bin")
+    let uniqueURL = duplicateDirectory.appendingPathComponent("unique.bin")
+    try? Data("identical-audio-bytes".utf8).write(to: duplicateURL)
+    try? Data("identical-audio-bytes".utf8).write(to: duplicateCopyURL)
+    try? Data("different-audio-bytes".utf8).write(to: uniqueURL)
+    func duplicateAsset(_ url: URL) -> AudioAsset {
+        AudioAsset(url: url, duration: 1, sampleRate: 48_000, channels: 2,
+                   peaks: [], frequencyBands: [])
+    }
+    let duplicateModel = SessionModel()
+    duplicateModel.assets = [duplicateAsset(duplicateURL), duplicateAsset(duplicateCopyURL), duplicateAsset(uniqueURL)]
+    duplicateModel.scanDuplicateContent()
+    for _ in 0..<100 where duplicateModel.duplicateScanPhase == .scanning {
+        try? await Task.sleep(for: .milliseconds(20))
+    }
+    check("duplicate scan completes",
+          duplicateModel.duplicateScanPhase == .completed
+            && duplicateModel.duplicateScanCompleted == 3
+            && duplicateModel.duplicateScanFailed == 0)
+    check("duplicate scan finds one identical pair",
+          duplicateModel.duplicateGroups.count == 1
+            && duplicateModel.duplicateGroups.first?.assetCount == 2)
+    if let group = duplicateModel.duplicateGroups.first,
+       let keepID = duplicateModel.assets.first(where: { $0.url == duplicateURL })?.id {
+        let removed = duplicateModel.removeDuplicateAssets(in: group, keeping: keepID)
+        check("duplicate removal keeps one and reports count",
+              removed == 1
+                && duplicateModel.assets.count == 2
+                && duplicateModel.assets.contains(where: { $0.id == keepID })
+                && duplicateModel.duplicateGroups.isEmpty)
+        duplicateModel.undoAppOperation()
+        check("duplicate removal is app-undoable", duplicateModel.assets.count == 3)
+    } else {
+        check("duplicate removal keeps one and reports count", false)
+    }
+    duplicateModel.scanDuplicateContent()
+    for _ in 0..<100 where duplicateModel.duplicateScanPhase == .scanning {
+        try? await Task.sleep(nanoseconds: 2_000_000)
+    }
+    duplicateModel.assets.append(
+        duplicateAsset(duplicateDirectory.appendingPathComponent("extra.bin"))
+    )
+    check("asset changes invalidate duplicate results",
+          duplicateModel.duplicateScanPhase == .idle && duplicateModel.duplicateGroups.isEmpty)
+    duplicateModel.scanDuplicateContent()
+    check("duplicate scan can be cancelled while scanning",
+          duplicateModel.duplicateScanPhase == .scanning)
+    duplicateModel.cancelDuplicateScan()
+    check("duplicate scan cancellation clears results",
+          duplicateModel.duplicateScanPhase == .cancelled
+            && duplicateModel.duplicateGroups.isEmpty
+            && duplicateModel.duplicateScanCurrentFile.isEmpty)
+    try? FileManager.default.removeItem(at: duplicateDirectory)
+
+    // Import preflight summarizes destinations and blocks ambiguous names.
+    let preflightModel = SessionModel()
+    _ = preflightModel.addGroups(["KICK MIX", "VOC MIX", "GTR MIX"])
+    var preflightAssets = [
+        makeAsset("pf-kick.wav"), makeAsset("pf-room.wav"),
+        makeAsset("pf-vocal.wav"), makeAsset("pf-free.wav")
+    ]
+    preflightAssets[0].tag = "KICK MIX"; preflightAssets[0].isAutoTagged = false
+    preflightAssets[1].tag = "GTR MIX"; preflightAssets[1].isAutoTagged = false
+    preflightAssets[2].tag = "VOC MIX"; preflightAssets[2].isAutoTagged = false
+    preflightAssets[3].tag = AudioAsset.unassignedTag; preflightAssets[3].isAutoTagged = false
+    preflightModel.assets = preflightAssets
+    preflightModel.monitoredTracks = [
+        namedTrack(0, "pf-kick", "KICK MIX"),
+        namedTrack(1, "pf-gtr-a", "GTR MIX"),
+        namedTrack(2, "pf-gtr-b", "GTR MIX")
+    ]
+    let preflight = preflightModel.importPreflight
+    check("import preflight counts targets and conflicts",
+          preflight.assetCount == 4 && preflight.assignedCount == 3
+            && preflight.unassignedCount == 1 && preflight.existingBusCount == 1
+            && preflight.missingBusCount == 1 && preflight.ambiguousBusCount == 1
+            && preflight.newTrackCount == 2 && preflight.mixFolderCount == 1
+            && preflight.operationCount == 5
+            && preflight.missingGroups == ["VOC MIX"]
+            && preflight.ambiguousGroups == ["GTR MIX"])
+    check("import preflight reports group statuses",
+          preflight.groups.first(where: { $0.name == "KICK MIX" })?.status == .existing
+            && preflight.groups.first(where: { $0.name == "VOC MIX" })?.status == .create
+            && preflight.groups.first(where: { $0.name == "GTR MIX" })?.status == .ambiguous
+            && preflight.groups.first(where: { $0.name == "未分配素材" })?.status == .unassigned)
+    check("import preflight reports per-asset destinations",
+          preflight.assets.first(where: { $0.filename == "pf-kick.wav" })?.destination == "KICK MIX"
+            && preflight.assets.first(where: { $0.filename == "pf-room.wav" })?.status == .ambiguous
+            && preflight.assets.first(where: { $0.filename == "pf-free.wav" })?.status == .unassigned
+            && !preflight.canImport)
+    preflightModel.monitoredTracks = [
+        namedTrack(0, "pf-kick", "KICK MIX"),
+        namedTrack(1, "pf-gtr", "GTR MIX")
+    ]
+    let resolvedPreflight = preflightModel.importPreflight
+    check("import preflight allows missing targets once ambiguity resolves",
+          resolvedPreflight.canImport && resolvedPreflight.ambiguousBusCount == 0
+            && resolvedPreflight.existingBusCount == 2
+            && resolvedPreflight.missingBusCount == 1
+            && resolvedPreflight.newTrackCount == 2
+            && resolvedPreflight.operationCount == 5)
+
     // MASTER FX state/command helpers.
     let masterFields = ["MASTER", "2", "A\u{001F}B", "1\u{001F}0"]
     let masterSnapshot = SessionModel.masterBusSnapshot(from: masterFields)
@@ -755,12 +1010,14 @@ Task { @MainActor in
             alias: "VST3: FX (Vendor)"
           ).encoded() == "MASTER_ADD_FX\t\tVendor: FX\tVST3: FX (Vendor)")
     check("MASTER move FX command encoding",
-          ReaperTrackCommand.moveMasterFX(from: 2, to: 0).encoded() == "MASTER_MOVE_FX\t\t2\t0")
+          ReaperTrackCommand.moveMasterFX(from: 2, to: 0, expectedName: "FX C").encoded()
+            == "MASTER_MOVE_FX\t\t2\t0\tFX C")
     check("MASTER remove FX command encoding",
-          ReaperTrackCommand.removeMasterFX(index: 1).encoded() == "MASTER_REMOVE_FX\t\t1")
+          ReaperTrackCommand.removeMasterFX(index: 1, expectedName: "FX B").encoded()
+            == "MASTER_REMOVE_FX\t\t1\tFX B")
     check("MASTER enable command encoding",
-          ReaperTrackCommand.setMasterFXEnabled(index: 1, enabled: false).encoded()
-            == "MASTER_SET_FX_ENABLED\t\t1\t0")
+          ReaperTrackCommand.setMasterFXEnabled(index: 1, enabled: false, expectedName: "FX B").encoded()
+            == "MASTER_SET_FX_ENABLED\t\t1\t0\tFX B")
     let masterPreset = FXChainPreset(name: "Master Chain", fxNames: ["A", "B"])
     check("MASTER preset creates append commands",
           SessionModel.masterPresetCommands(for: masterPreset).map { $0.encoded() }
@@ -812,6 +1069,334 @@ Task { @MainActor in
           SessionModel().recentTrackColors.isEmpty)
     colorModel.clearRecentTrackColors()
     check("recent track colors clear", colorModel.recentTrackColors.isEmpty)
+
+    // The material workspace compresses its side panes before the center
+    // content can be clipped by the default 1240pt window width.
+    check("material layout keeps full panes at 1360",
+          MaterialWorkspaceLayout.sidebarWidth(forWindowWidth: 1360) == 238
+            && MaterialWorkspaceLayout.inspectorWidth(forWindowWidth: 1360) == 310
+            && MaterialWorkspaceLayout.contentWidth(forWindowWidth: 1360) == 810)
+    check("material layout compresses side panes below 1320",
+          MaterialWorkspaceLayout.sidebarWidth(forWindowWidth: 1319) == 200
+            && MaterialWorkspaceLayout.inspectorWidth(forWindowWidth: 1319) == 264
+            && MaterialWorkspaceLayout.contentWidth(forWindowWidth: 1319) == 853)
+    check("material layout switches to compact at 1240",
+          MaterialWorkspaceLayout.isCompact(forWindowWidth: 1240)
+            && MaterialWorkspaceLayout.contentWidth(forWindowWidth: 1240) == 774)
+    check("material layout restores full panes at the 1320 breakpoint",
+          !MaterialWorkspaceLayout.isCompact(forWindowWidth: 1320)
+            && MaterialWorkspaceLayout.sidebarWidth(forWindowWidth: 1320) == 238
+            && MaterialWorkspaceLayout.contentWidth(forWindowWidth: 1320) == 770)
+    check("material layout never drops center below its required width",
+          ([1240, 1319, 1320, 1360] as [CGFloat]).allSatisfy {
+              MaterialWorkspaceLayout.contentWidth(forWindowWidth: $0) >= 766
+          })
+    check("material table aligns headers and rows on one 24pt rail",
+          MaterialTableLayout.contentInset == 24
+            && MaterialTableLayout.rowOuterInset == 12
+            && MaterialTableLayout.rowInnerInset == 12
+            && MaterialTableLayout.rowContentInset == MaterialTableLayout.contentInset
+            && MaterialTableLayout.nameWidth == 138)
+    check("material table keeps ten fixed columns with one 8pt gap",
+          MaterialTableLayout.columnSpacing == 8
+            && MaterialTableLayout.selectionWidth == 30
+            && MaterialTableLayout.playbackWidth == 30
+            && MaterialTableLayout.nameWidth == 138
+            && MaterialTableLayout.pairColumnWidth == 34
+            && MaterialTableLayout.channelWidth == 42
+            && MaterialTableLayout.durationWidth == 64
+            && MaterialTableLayout.sampleRateWidth == 52
+            && MaterialTableLayout.mixWidth == 162
+            && MaterialTableLayout.confidenceWidth == 38
+            && MaterialTableLayout.removeWidth == 24
+            && MaterialTableLayout.baseTableWidth == 686)
+    check("material table separates L/R and confidence badges",
+          MaterialTableLayout.pairBadgeWidth == 20
+            && MaterialTableLayout.pairBadgeHeight == 18
+            && MaterialTableLayout.confidenceBadgeWidth == 28
+            && MaterialTableLayout.confidenceBadgeHeight == 18
+            && MaterialTableLayout.mixMenuWidth == 136)
+    check("material page shell shares the content rail and control heights",
+          MaterialTableLayout.sidebarCardInnerInset == 12
+            && MaterialTableLayout.playbackOuterInset + MaterialTableLayout.playbackInnerInset
+                == MaterialTableLayout.contentInset
+            && MaterialTableLayout.searchFieldHeight == 36
+            && MaterialTableLayout.tableHeaderHeight == 32
+            && MaterialTableLayout.columnSpacing == 8)
+    check("material table columns fill the available width without stretching the name",
+          ([1200, 1240, 1320, 1360] as [CGFloat]).allSatisfy { width in
+              let columns = MaterialTableLayout.columns(forWindowWidth: width)
+              return columns.name == MaterialTableLayout.nameWidth
+                  && abs(columns.totalWidth - MaterialTableLayout.tableWidth(forWindowWidth: width)) < 0.01
+          })
+    check("material table extra width grows only the non-name columns",
+          MaterialTableLayout.columns(forWindowWidth: 1360).name == MaterialTableLayout.nameWidth
+            && MaterialTableLayout.columns(forWindowWidth: 1360).mix
+                > MaterialTableLayout.columns(forWindowWidth: 1200).mix
+            && MaterialTableLayout.columns(forWindowWidth: 1360).confidence
+                > MaterialTableLayout.columns(forWindowWidth: 1200).confidence)
+    check("material name marquee waits on overflow and uses a readable speed",
+          MaterialNameMarqueePolicy.hoverDelaySeconds == 0.3
+            && MaterialNameMarqueePolicy.leadInSeconds == 0.4
+            && MaterialNameMarqueePolicy.speed == 32
+            && !MaterialNameMarqueePolicy.shouldScroll(textWidth: 200.4, containerWidth: 200)
+            && MaterialNameMarqueePolicy.shouldScroll(textWidth: 201, containerWidth: 200)
+            && abs(MaterialNameMarqueePolicy.scrollDuration(textWidth: 300, containerWidth: 200)
+                - 3.125) < 0.001)
+    check("main window tracker accepts the real titled window",
+          MainWindowLayout.isMainWindowCandidate(
+              isSheet: false, hasSheetParent: false, isPanel: false,
+              isTitled: true, hasParentWindow: false, width: 1360
+          ))
+    check("space shortcut only plays for a selected material outside editors and panels",
+          MaterialPlaybackShortcutPolicy.shouldHandleSpace(
+              isMaterialWorkspace: true, hasModalPanel: false, isEditingText: false,
+              hasSelectedAsset: true, hasModifiers: false
+          )
+            && !MaterialPlaybackShortcutPolicy.shouldHandleSpace(
+                isMaterialWorkspace: false, hasModalPanel: false, isEditingText: false,
+                hasSelectedAsset: true, hasModifiers: false
+            )
+            && !MaterialPlaybackShortcutPolicy.shouldHandleSpace(
+                isMaterialWorkspace: true, hasModalPanel: true, isEditingText: false,
+                hasSelectedAsset: true, hasModifiers: false
+            )
+            && !MaterialPlaybackShortcutPolicy.shouldHandleSpace(
+                isMaterialWorkspace: true, hasModalPanel: false, isEditingText: true,
+                hasSelectedAsset: true, hasModifiers: false
+            )
+            && !MaterialPlaybackShortcutPolicy.shouldHandleSpace(
+                isMaterialWorkspace: true, hasModalPanel: false, isEditingText: false,
+                hasSelectedAsset: false, hasModifiers: false
+            )
+            && !MaterialPlaybackShortcutPolicy.shouldHandleSpace(
+                isMaterialWorkspace: true, hasModalPanel: false, isEditingText: false,
+                hasSelectedAsset: true, hasModifiers: true
+            ))
+    let undoMenuModel = UndoRedoMenuModel()
+    var undoMenuChanges = 0
+    let undoMenuCancellable = undoMenuModel.objectWillChange.sink { _ in undoMenuChanges += 1 }
+    undoMenuModel.update(canUndo: true, undoLabel: "导入音频", canRedo: false, redoLabel: "")
+    undoMenuModel.update(canUndo: true, undoLabel: "导入音频", canRedo: false, redoLabel: "")
+    undoMenuModel.update(canUndo: true, undoLabel: "改名", canRedo: true, redoLabel: "改名")
+    undoMenuCancellable.cancel()
+    check("undo menu snapshot deduplicates and tracks labels",
+          undoMenuChanges == 2
+            && undoMenuModel.snapshot.canUndo
+            && undoMenuModel.snapshot.undoLabel == "改名"
+            && undoMenuModel.snapshot.canRedo
+            && undoMenuModel.snapshot.redoLabel == "改名")
+    check("main window tracker ignores sheets and panels",
+          !MainWindowLayout.isMainWindowCandidate(
+              isSheet: true, hasSheetParent: false, isPanel: false,
+              isTitled: true, hasParentWindow: false, width: 1360
+          )
+            && !MainWindowLayout.isMainWindowCandidate(
+                isSheet: false, hasSheetParent: true, isPanel: false,
+                isTitled: true, hasParentWindow: false, width: 1360
+            )
+            && !MainWindowLayout.isMainWindowCandidate(
+                isSheet: false, hasSheetParent: false, isPanel: true,
+                isTitled: true, hasParentWindow: false, width: 1360
+            )
+            && !MainWindowLayout.isMainWindowCandidate(
+                isSheet: false, hasSheetParent: false, isPanel: false,
+                isTitled: true, hasParentWindow: true, width: 1360
+            )
+            && !MainWindowLayout.isMainWindowCandidate(
+                isSheet: false, hasSheetParent: false, isPanel: false,
+                isTitled: false, hasParentWindow: false, width: 1360
+            )
+            && !MainWindowLayout.isMainWindowCandidate(
+                isSheet: false, hasSheetParent: false, isPanel: false,
+                isTitled: true, hasParentWindow: false, width: 1120
+            ))
+    check("saved main-window frame rejects route-sheet dimensions",
+          MainWindowLayout.isPlausibleSavedFrame(width: 1240, height: 760)
+            && MainWindowLayout.isPlausibleSavedFrame(width: 1360, height: 860)
+            && !MainWindowLayout.isPlausibleSavedFrame(width: 1120, height: 720)
+            && !MainWindowLayout.isPlausibleSavedFrame(width: 0, height: 0))
+
+    let helpDocs = [
+        HelpSearchDocument(
+            id: "undo", order: 0,
+            title: "撤销与恢复", subtitle: "回退错误的操作",
+            keywords: "undo 撤回",
+            body: "使用撤销可以回退上一步，撤回错误操作。"
+        ),
+        HelpSearchDocument(
+            id: "theme", order: 1,
+            title: "外观与主题", subtitle: "深色浅色切换",
+            keywords: "theme appearance 颜色模式 暗色 亮色",
+            body: "在更多菜单切换深色或浅色外观。"
+        ),
+        HelpSearchDocument(
+            id: "routing", order: 2,
+            title: "路由与发送模式", subtitle: "发送、接收和推子后",
+            keywords: "route send receive 发送 声像 推子前",
+            body: "路由映射：选择来源轨道，点击目标添加发送；发送模式包括推子后（声像后）和推子前。"
+        ),
+        HelpSearchDocument(
+            id: "importing", order: 3,
+            title: "导入音频与素材", subtitle: "整理素材与试听",
+            keywords: "import audio file 导入 素材 波形 试听",
+            body: "导入音频文件后自动识别分组与波形，按需试听。"
+        ),
+        HelpSearchDocument(
+            id: "connection", order: 4,
+            title: "连接 REAPER", subtitle: "桥接脚本与连接设置",
+            keywords: "reaper bridge connect 连接 桥接 脚本",
+            body: "安装并运行 ReaperPrep 桥接脚本，然后检查 REAPER 连接。"
+        ),
+        HelpSearchDocument(
+            id: "about", order: 5,
+            title: "关于本应用", subtitle: "版本、许可与创作信息",
+            keywords: "about version 版本 许可 授权",
+            body: "Mixx Tools for Reaper 由 郁围YUV 创作，永久免费。"
+        ),
+        HelpSearchDocument(
+            id: "bodyOnly", order: 6,
+            title: "快捷键与常见问题", subtitle: "键盘操作与故障排查",
+            keywords: "shortcut FAQ 快捷键 常见问题",
+            body: "撤销可以用快捷键；重做在编辑菜单。"
+        )
+    ]
+
+    let undoOutcome = HelpSearchEngine.search(query: "回退", documents: helpDocs)
+    check("help search related terms", undoOutcome.hits.first?.id == "undo"
+          && undoOutcome.relatedTerms == ["撤销", "撤回", "undo"]
+          && undoOutcome.highlightTerms.contains("回退")
+          && undoOutcome.highlightTerms.contains("撤销"),
+          "hits=\(undoOutcome.hits.map(\.id)) related=\(undoOutcome.relatedTerms)")
+
+    let rankingOutcome = HelpSearchEngine.search(query: "撤销", documents: helpDocs)
+    let titleScore = rankingOutcome.hits.first?.score ?? 0
+    let bodyScore = rankingOutcome.hits.first(where: { $0.id == "bodyOnly" })?.score ?? 0
+    check("help search title ranks above body", rankingOutcome.hits.first?.id == "undo"
+          && bodyScore > 0 && titleScore > bodyScore,
+          "hits=\(rankingOutcome.hits.map { "\($0.id):\($0.score)" })")
+
+    let themeOutcome = HelpSearchEngine.search(query: "深浅切换", documents: helpDocs)
+    check("help search concept synonyms", themeOutcome.hits.first?.id == "theme"
+          && themeOutcome.relatedTerms.contains("外观"),
+          "hits=\(themeOutcome.hits.map(\.id)) related=\(themeOutcome.relatedTerms)")
+
+    let modeOutcome = HelpSearchEngine.search(query: "发送模式", documents: helpDocs)
+    check("help search grouped send mode", modeOutcome.hits.first?.id == "routing"
+          && modeOutcome.relatedTerms.contains("路由")
+          && modeOutcome.relatedTerms.contains("推子后"),
+          "hits=\(modeOutcome.hits.map(\.id)) related=\(modeOutcome.relatedTerms)")
+
+    let connectionOutcome = HelpSearchEngine.search(query: "reaper连接", documents: helpDocs)
+    check("help search multi-concept query",
+          connectionOutcome.hits.map(\.id) == ["connection"],
+          "hits=\(connectionOutcome.hits.map(\.id))")
+
+    let prefixOutcome = HelpSearchEngine.search(query: "rout", documents: helpDocs)
+    check("help search ASCII prefix", prefixOutcome.hits.first?.id == "routing",
+          "hits=\(prefixOutcome.hits.map(\.id))")
+
+    let bodyOutcome = HelpSearchEngine.search(query: "永久", documents: helpDocs)
+    check("help search body match", bodyOutcome.hits.map(\.id) == ["about"],
+          "hits=\(bodyOutcome.hits.map(\.id))")
+
+    let bothOutcome = HelpSearchEngine.search(query: "撤销 重做", documents: helpDocs)
+    check("help search requires every concept", bothOutcome.hits.map(\.id) == ["bodyOnly"],
+          "hits=\(bothOutcome.hits.map(\.id))")
+
+    let missingOutcome = HelpSearchEngine.search(query: "zzzz", documents: helpDocs)
+    check("help search no-result suggestions", missingOutcome.hits.isEmpty
+          && missingOutcome.suggestions.contains("撤销"),
+          "suggestions=\(missingOutcome.suggestions)")
+
+    let highlightRanges = HelpSearchHighlighter.ranges(
+        in: "发送模式", terms: ["发送", "发送模式"]
+    )
+    check("help search merged highlight ranges",
+          highlightRanges.count == 1 && highlightRanges.first?.length == 4,
+          "ranges=\(highlightRanges.map { "\($0.location):\($0.length)" })")
+
+    let essentialTooltip = TooltipPolicy.presentation(priority: .essential, disabledReason: nil)
+    check("essential tooltip shows full content",
+          essentialTooltip.showsTooltip && essentialTooltip.showsDetail
+            && essentialTooltip.showsAccessibilityHint)
+    let helpfulTooltip = TooltipPolicy.presentation(priority: .helpful, disabledReason: nil)
+    check("helpful tooltip shows concise content",
+          helpfulTooltip.showsTooltip && helpfulTooltip.showsDetail
+            && helpfulTooltip.showsAccessibilityHint)
+    let silentTooltip = TooltipPolicy.presentation(priority: .none, disabledReason: nil)
+    check("unimportant enabled control has no tooltip",
+          !silentTooltip.showsTooltip && !silentTooltip.showsAccessibilityHint)
+    let disabledSilentTooltip = TooltipPolicy.presentation(priority: .none, disabledReason: "请先连接 REAPER。")
+    check("unimportant disabled control still explains why",
+          disabledSilentTooltip.showsTooltip && !disabledSilentTooltip.showsDetail
+            && disabledSilentTooltip.showsAccessibilityHint)
+    check("none tooltip accessibility hint is reason only",
+          TooltipPolicy.accessibilityHint(
+              priority: .none,
+              detail: "不应朗读的详情",
+              shortcut: "不应朗读的快捷键",
+              disabledReason: "请先连接 REAPER。"
+          ) == "不可用：请先连接 REAPER。")
+    let helpfulHint = TooltipPolicy.accessibilityHint(
+        priority: .helpful,
+        detail: "调整发送电平。",
+        shortcut: "↑/↓",
+        disabledReason: "请先连接 REAPER。"
+    )
+    check("helpful tooltip accessibility hint includes details",
+          helpfulHint == "调整发送电平。 快捷键：↑/↓ 不可用：请先连接 REAPER。",
+          helpfulHint ?? "nil")
+
+    let catalogText = "CATALOG\t14\treq-1\t2\n"
+        + "PLUGIN\tVST3%3A ReaEQ %28Cockos%29\tVST3%3AReaEQ %28Cockos%29\n"
+        + "PLUGIN\tVST3i%3A Synth %28Acme%29\tVST3i%3ASynth\n"
+    let catalog = SessionModel.parsePluginCatalog(catalogText)
+    check("plugin catalog parses header/rows",
+          catalog?.count == 2 && catalog?.requestID == "req-1"
+            && catalog?.plugins.map(\.fxName) == ["VST3: ReaEQ (Cockos)", "VST3i: Synth (Acme)"],
+          "catalog=\(String(describing: catalog))")
+    check("plugin catalog rejects old protocol",
+          SessionModel.parsePluginCatalog(
+            catalogText.replacingOccurrences(of: "CATALOG\t14", with: "CATALOG\t13")
+          ) == nil)
+    check("plugin catalog rejects truncated catalog",
+          SessionModel.parsePluginCatalog(
+            catalogText.replacingOccurrences(
+                of: "CATALOG\t14\treq-1\t2",
+                with: "CATALOG\t14\treq-1\t3"
+            )
+          ) == nil)
+    check("plugin catalog treats dash request as absent",
+          SessionModel.parsePluginCatalog(
+            catalogText.replacingOccurrences(of: "req-1", with: "-")
+          )?.requestID == nil)
+
+    let eqPlugin = SessionModel.PluginSnapshot(
+        fxName: "VST3: ReaEQ (Cockos)", ident: "VST3:ReaEQ (Cockos)"
+    )
+    let synthPlugin = SessionModel.PluginSnapshot(
+        fxName: "VST3i: Synth (Acme)", ident: "VST3i:Synth"
+    )
+    let jsPlugin = SessionModel.PluginSnapshot(
+        fxName: "JS: Utility/volume_pan", ident: "JS: Utility/volume_pan"
+    )
+    let pluginIndex = SessionModel.PluginCatalogIndex(
+        plugins: [eqPlugin, synthPlugin, jsPlugin],
+        vendorNames: [:]
+    )
+    check("plugin catalog index formats",
+          pluginIndex.plugins(for: "全部").count == 3
+            && pluginIndex.plugins(for: "VST3").count == 2
+            && pluginIndex.plugins(for: "乐器").count == 1
+            && pluginIndex.plugins(for: "JS").count == 1,
+          "formats=\(pluginIndex.pluginsByFormat.keys.sorted())")
+    check("plugin catalog index search fields",
+          pluginIndex.searchFields[eqPlugin.id]?.name == "vst3: reaeq (cockos)"
+            && pluginIndex.searchFields[eqPlugin.id]?.ident == "vst3:reaeq (cockos)")
+    check("plugin catalog index vendors",
+          pluginIndex.vendors(for: "VST3").contains("Cockos")
+            && pluginIndex.vendors(for: "VST3").contains("Acme"))
 
     // Let recovery tasks from earlier test models finish before testing one
     // specific autosave writer.

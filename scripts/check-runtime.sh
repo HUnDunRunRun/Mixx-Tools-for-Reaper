@@ -13,6 +13,9 @@ swiftc -O \
   "$ROOT/Sources/ReaperPrepApp/AudioOutputDevices.swift" \
   "$ROOT/Sources/ReaperPrepApp/SessionModel.swift" \
   "$ROOT/Sources/ReaperPrepApp/AppUIState.swift" \
+  "$ROOT/Sources/ReaperPrepApp/SendFaderMath.swift" \
+  "$ROOT/Sources/ReaperPrepApp/HelpSearch.swift" \
+  "$ROOT/Sources/ReaperPrepApp/TooltipPolicy.swift" \
   "$ROOT/Sources/ReaperPrepApp/StatusMenuContent.swift" \
   "$ROOT/scripts/model-runtime-checks/main.swift" \
   -o "$TMP/model-runtime-checks"

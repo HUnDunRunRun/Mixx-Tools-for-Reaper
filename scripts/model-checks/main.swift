@@ -60,6 +60,63 @@ check("color history keeps newest 12",
         && trackColorHistory.first?.red == 19
         && trackColorHistory.last?.red == 8)
 
+// Material check findings and duplicate grouping.
+func materialCheckAsset(
+    _ name: String,
+    duration: TimeInterval = 1,
+    sampleRate: Double = 48_000,
+    channels: Int = 2,
+    peak: Float = 0.5,
+    truePeak: Double? = nil
+) -> AudioAsset {
+    AudioAsset(url: URL(fileURLWithPath: "/tmp/\(name)"), duration: duration,
+               sampleRate: sampleRate, channels: channels, peaks: [[peak]],
+               frequencyBands: [], truePeakDBTP: truePeak)
+}
+func findingKinds(_ assets: [AudioAsset]) -> [MaterialCheckKind] {
+    MaterialCheckBuilder.findings(for: assets).map(\.kind)
+}
+check("material checks return nothing for empty asset list",
+      MaterialCheckBuilder.findings(for: []).isEmpty)
+let rateA = materialCheckAsset("rate-a.wav", sampleRate: 48_000)
+let rateB = materialCheckAsset("rate-b.wav", sampleRate: 44_100)
+check("material check detects mixed sample rates",
+      findingKinds([rateA, rateB]) == [.sampleRate]
+        && MaterialCheckBuilder.findings(for: [rateA, rateB]).first?.assetIDs == [rateA.id, rateB.id])
+let durationA = materialCheckAsset("duration-a.wav", duration: 1.0)
+let durationB = materialCheckAsset("duration-b.wav", duration: 2.0)
+check("material check detects duration spread",
+      findingKinds([durationA, durationB]) == [.durationSpread])
+let silent = materialCheckAsset("silent.wav", peak: 0.0001)
+check("material check detects silence",
+      findingKinds([silent]) == [.silence]
+        && MaterialCheckBuilder.findings(for: [silent]).first?.severity == .warning)
+let clipped = materialCheckAsset("clipped.wav", peak: 0.999)
+check("material check detects clipping", findingKinds([clipped]) == [.clipping])
+let hotTruePeak = materialCheckAsset("hot.wav", truePeak: -0.05)
+check("material check detects true peak",
+      findingKinds([hotTruePeak]) == [.truePeak])
+let unpairedLeft = materialCheckAsset("26 Snare_L.wav", channels: 1)
+let unpairedRight = materialCheckAsset("27 Snare_R.wav", channels: 1)
+check("material check reports unpaired side assets by ID",
+      MaterialCheckBuilder.findings(for: [unpairedLeft]).first?.assetIDs == [unpairedLeft.id]
+        && MaterialCheckBuilder.findings(for: [unpairedLeft, unpairedRight]).isEmpty
+        && LRAutoPairer.unpairedSideAssets([unpairedLeft]).map(\.id) == [unpairedLeft.id])
+let mixedMono = materialCheckAsset("mono.wav", channels: 1)
+let mixedStereo = materialCheckAsset("stereo.wav", channels: 2)
+check("material check detects mixed channel layouts",
+      findingKinds([mixedMono, mixedStereo]) == [.mixedChannels])
+let duplicateA = UUID(), duplicateB = UUID(), duplicateC = UUID(), singleAssetID = UUID()
+let duplicateGroups = MaterialDuplicateGrouping.groups(
+    from: [duplicateA: "hash-a", duplicateB: "hash-b", duplicateC: "hash-b", singleAssetID: "hash-single"],
+    orderedIDs: [singleAssetID, duplicateB, duplicateC, duplicateA]
+)
+check("duplicate grouping keeps repeated hashes in asset order",
+      duplicateGroups.count == 1
+        && duplicateGroups[0].contentHash == "hash-b"
+        && duplicateGroups[0].assetIDs == [duplicateB, duplicateC]
+        && duplicateGroups[0].assetCount == 2)
+
 // Filename tag suggestions, including the misspelled stem names found in the
 // supplied libraries ("Tumpets") and numeric prefixes.
 for (name, expected) in [
@@ -137,6 +194,111 @@ check("match tokens room", AudioAsset.matchTokens("DR ROOM MIX") == ["room"], "\
 check("match tokens piano", AudioAsset.matchTokens("A PIANO MIX") == ["piano"], "\(AudioAsset.matchTokens("A PIANO MIX"))")
 check("match tokens vocals stem", AudioAsset.matchTokens("VOCALS MIX") == ["vocal"], "\(AudioAsset.matchTokens("VOCALS MIX"))")
 check("match tokens 808", AudioAsset.matchTokens("808 MIX") == ["808"], "\(AudioAsset.matchTokens("808 MIX"))")
+
+// Automatic MIX matching exposes rule-based confidence without changing the
+// chosen group. The legacy aliases keep old rule targets resolvable.
+let matchGroups = [
+    MixGroup(name: "KICK MIX"),
+    MixGroup(name: "SNARE MIX"),
+    MixGroup(name: "FX MIX"),
+    MixGroup(id: "DR ROOM MIX", name: "DR ROOM MIX"),
+    MixGroup(id: "custom-kick", name: "KICK BUS")
+]
+let ruleMatch = AudioTagMatcher.resolve(
+    filename: "Snare Top Take.wav",
+    rules: [AudioTagRule(keyword: "snare", group: "KICK MIX")],
+    groups: matchGroups,
+    detectedReaperMixNames: []
+)
+check("rule match confidence", ruleMatch?.confidence == .rule, "\(String(describing: ruleMatch?.confidence))")
+check("rule match keeps rule target", ruleMatch?.groupID == "KICK MIX", ruleMatch?.groupID ?? "nil")
+check("rule match evidence", ruleMatch?.evidence.ruleKeyword == "snare")
+
+let disabledRule = AudioTagRule(keyword: "snare", group: "KICK MIX", enabled: false)
+let noRuleMatch = AudioTagMatcher.resolve(
+    filename: "Snare Top Take.wav",
+    rules: [disabledRule],
+    groups: matchGroups,
+    detectedReaperMixNames: []
+)
+check("disabled rule ignored", noRuleMatch?.confidence != .rule && noRuleMatch?.groupID == "SNARE MIX")
+
+let highMatch = AudioTagMatcher.resolve(
+    filename: "Snare Top.wav",
+    rules: [],
+    groups: matchGroups,
+    detectedReaperMixNames: ["SNARE MIX"]
+)
+check("high confidence", highMatch?.confidence == .high, "\(String(describing: highMatch?.confidence))")
+check("high confidence evidence", highMatch?.evidence.strongEvidenceCount == 3
+      && highMatch?.evidence.specificTokenMatches == ["snare"])
+
+let twoSignalHigh = AudioTagMatcher.resolve(
+    filename: "Snare Take.wav",
+    rules: [],
+    groups: matchGroups,
+    detectedReaperMixNames: []
+)
+check("two strong signals are high", twoSignalHigh?.confidence == .high
+      && twoSignalHigh?.evidence.hasCanonicalName == true
+      && twoSignalHigh?.evidence.specificTokenMatches == ["snare"],
+      "\(String(describing: twoSignalHigh?.confidence))")
+
+let canonicalMedium = AudioTagMatcher.resolve(
+    filename: "SNR Take.wav",
+    rules: [],
+    groups: matchGroups,
+    detectedReaperMixNames: []
+)
+check("canonical-only medium", canonicalMedium?.confidence == .medium
+      && canonicalMedium?.groupID == "SNARE MIX")
+
+let reaperMedium = AudioTagMatcher.resolve(
+    filename: "BD Take.wav",
+    rules: [],
+    groups: matchGroups,
+    detectedReaperMixNames: ["KICK BUS"]
+)
+check("reaper-only medium", reaperMedium?.confidence == .medium
+      && reaperMedium?.groupID == "custom-kick")
+
+let genericMatch = AudioTagMatcher.resolve(
+    filename: "FX.wav",
+    rules: [],
+    groups: matchGroups,
+    detectedReaperMixNames: []
+)
+check("generic-only low", genericMatch?.confidence == .low
+      && genericMatch?.evidence.specificTokenMatches.isEmpty == true
+      && genericMatch?.evidence.genericTokenMatches == ["fx"])
+
+let tieMatch = AudioTagMatcher.resolve(
+    filename: "Kick Take.wav",
+    rules: [],
+    groups: [MixGroup(id: "kick-a", name: "KICK MIX"), MixGroup(id: "kick-b", name: "KICK MIX")],
+    detectedReaperMixNames: ["KICK MIX"]
+)
+check("tie lowers confidence", tieMatch?.confidence == .low
+      && tieMatch?.evidence.tiedGroupNames.count == 2, "\(String(describing: tieMatch))")
+check("tie keeps original order", tieMatch?.groupID == "kick-a", tieMatch?.groupID ?? "nil")
+
+let legacyRuleMatch = AudioTagMatcher.resolve(
+    filename: "Room Take.wav",
+    rules: [AudioTagRule(keyword: "room", group: "ROOM MIX")],
+    groups: matchGroups,
+    detectedReaperMixNames: []
+)
+check("legacy group alias resolves", legacyRuleMatch?.groupID == "DR ROOM MIX",
+      legacyRuleMatch?.groupID ?? "nil")
+check("legacy legacy id lookup", AudioTagMatcher.resolveGroupID("OH MIX", in: [MixGroup(name: "OVERHEAD MIX")]) == "OVERHEAD MIX")
+
+let noCandidate = AudioTagMatcher.resolve(
+    filename: "Conga.wav",
+    rules: [],
+    groups: matchGroups,
+    detectedReaperMixNames: []
+)
+check("unassigned has no confidence", noCandidate == nil, "\(String(describing: noCandidate))")
 
 // L/R pairs whose two sides carry different leading track numbers.
 var pairs = [mono("12 OH_L.wav"), mono("13 OH_R.wav"), mono("14 ROOM_L.wav"), mono("15 ROOM_R.wav")]
@@ -231,10 +393,36 @@ check("parent to child blocked by folder edge", parentToChild.edges.isEmpty && p
       "\(parentToChild)")
 check("folder graph has no existing cycle", !RoutingGraph.hasCycle(folderGraph))
 check("explicit cycle detected", RoutingGraph.hasCycle(["A": ["B"], "B": ["A"]]))
-check("protocol 10 compatible", BridgeProtocol.isCompatible(10))
-check("protocol 9 rejected", !BridgeProtocol.isCompatible(9))
+let cycleOrder: [String: Set<String>] = ["A": ["C"], "B": ["A"], "C": ["B"], "D": []]
+check("first cycle track follows project order",
+      RoutingGraph.firstCycleTrack(in: cycleOrder, order: ["D", "B", "A", "C"]) == "B")
+check("first cycle track nil for acyclic graph",
+      RoutingGraph.firstCycleTrack(in: ["A": ["B"], "B": []], order: ["A", "B"]) == nil)
+check("protocol 14 compatible", BridgeProtocol.isCompatible(14))
+check("protocol 13 rejected", !BridgeProtocol.isCompatible(13))
 check("protocol 5 rejected", !BridgeProtocol.isCompatible(5))
 check("protocol 7 rejected", !BridgeProtocol.isCompatible(7))
+var refreshState = PluginCatalogRefreshState()
+let refreshStart = Date(timeIntervalSince1970: 100)
+refreshState.begin(requestID: "req-1", at: refreshStart)
+check("plugin refresh begins", refreshState.isRefreshing && refreshState.requestID == "req-1")
+check("plugin refresh rejects wrong request",
+      !refreshState.complete(requestID: "other", count: 9, at: refreshStart.addingTimeInterval(1)))
+check("plugin refresh keeps pending after wrong request", refreshState.isRefreshing)
+check("plugin refresh completes matching request",
+      refreshState.complete(requestID: "req-1", count: 9, at: refreshStart.addingTimeInterval(1)))
+check("plugin refresh success state",
+      refreshState.phase == .succeeded && !refreshState.isRefreshing && refreshState.pluginCount == 9)
+var timedRefresh = PluginCatalogRefreshState()
+timedRefresh.begin(requestID: "req-2", at: refreshStart)
+check("plugin refresh not timed out early",
+      !timedRefresh.hasTimedOut(at: refreshStart.addingTimeInterval(14), limit: 15))
+check("plugin refresh times out", timedRefresh.hasTimedOut(at: refreshStart.addingTimeInterval(16), limit: 15))
+timedRefresh.fail("timeout")
+check("plugin refresh failure state",
+      timedRefresh.phase == .failed && timedRefresh.errorMessage == "timeout" && !timedRefresh.isRefreshing)
+timedRefresh.noteCatalog(count: 5, at: refreshStart.addingTimeInterval(20))
+check("catalog arrival clears failure", timedRefresh.phase == .succeeded && timedRefresh.errorMessage == nil)
 check("mix group name valid", MixGroupName.normalized("  VOC MIX  ") == "VOC MIX")
 check("mix group name drum fx", MixGroupName.normalized("DRUM FX") == "DRUM FX")
 check("mix group name invalid", MixGroupName.normalized("VOCALS") == nil)

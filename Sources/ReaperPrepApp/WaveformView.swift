@@ -27,10 +27,13 @@ struct WaveformView: View {
             for (channel, values) in peaks.enumerated() {
                 let centerY = channelHeight * (CGFloat(channel) + 0.5)
                 let channelBands = channel < frequencyBands.count ? frequencyBands[channel] : []
+                let denominator = CGFloat(max(1, values.count - 1))
                 var paths = Array(repeating: Path(), count: 3)
                 var fallbackPath = Path()
-                for (i, peak) in values.enumerated() {
-                    let x = CGFloat(i) / CGFloat(max(1, values.count - 1)) * size.width
+                for i in 0..<values.count {
+                    let peak = values[i]
+                    let fraction = values.count > 1 ? CGFloat(i) / denominator : 0.5
+                    let x = fraction * size.width
                     let peakHeight = CGFloat(min(1, peak)) * channelHeight * 0.46
                     guard peakHeight > 0.25 else { continue }
                     if channelBands.count == 3, channelBands.allSatisfy({ i < $0.count }) {
@@ -49,7 +52,7 @@ struct WaveformView: View {
                     }
                 }
 
-                let lineWidth = max(1, size.width / CGFloat(values.count) * 0.82)
+                let lineWidth = max(1, min(2.5, size.width / CGFloat(max(1, values.count)) * 0.82))
                 if !fallbackPath.isEmpty {
                     context.stroke(fallbackPath, with: .color(Self.bandColors[1]), lineWidth: lineWidth)
                 }
@@ -60,6 +63,8 @@ struct WaveformView: View {
                 context.stroke(mid, with: .color(Self.bandColors[0].opacity(0.16)), lineWidth: 0.5)
             }
         }
+        .clipped()
         .accessibilityLabel("音频波形")
+        .accessibilityValue("完整波形")
     }
 }

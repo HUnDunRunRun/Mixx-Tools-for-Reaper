@@ -4,6 +4,8 @@ local root = reaper.GetResourcePath() .. sep .. "ReaperPrep"
 local queue_path = root .. sep .. "queue.tsv"
 local track_operations_path = root .. sep .. "track-operations.tsv"
 local track_operations_result_path = root .. sep .. "track-operations-result.tsv"
+local track_operations_journal_path = root .. sep .. "track-operations-journal.tsv"
+local import_journal_path = root .. sep .. "import-journal.tsv"
 local plugin_catalog_path = root .. sep .. "plugin-catalog.tsv"
 local plugin_catalog_request_path = root .. sep .. "plugin-catalog-request.txt"
 local state_path = root .. sep .. "state.txt"
@@ -11,7 +13,7 @@ local result_path = root .. sep .. "result.txt"
 local progress_path = root .. sep .. "import-progress.tsv"
 local heartbeat_path = root .. sep .. "heartbeat.txt"
 
-local bridge_protocol_version = 10
+local bridge_protocol_version = 14
 local INSTANCE_SECTION = "ReaperPrep"
 local INSTANCE_KEY = "bridge_instance"
 local instance_token = tostring(os.time()) .. "-" .. tostring(math.floor(math.random() * 1000000000))
@@ -46,16 +48,9 @@ for char in ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~
 end
 local function encode(value)
   if value == nil or value == "" then return "" end
-  local out = {}
-  for index = 1, #value do
-    local char = value:sub(index, index)
-    if SAFE_BYTES[char] then
-      out[#out + 1] = char
-    else
-      out[#out + 1] = string.format("%%%02X", string.byte(char))
-    end
-  end
-  return table.concat(out)
+  return (value:gsub("[^A-Za-z0-9%-_%.~]", function(char)
+    return string.format("%%%02X", string.byte(char))
+  end))
 end
 
 -- Write via a temporary file and rename. POSIX rename replaces the destination
@@ -104,9 +99,95 @@ local function write_import_progress(completed, total, filename, phase)
 end
 
 local function write_result(path, rows)
-  write_atomic(path, function(file)
+  return write_atomic(path, function(file)
     for _, row in ipairs(rows) do file:write(row, "\n") end
   end)
+end
+
+local function read_job_file(path)
+  local file = io.open(path, "r")
+  if not file then return nil, nil end
+  local lines = {}
+  for line in file:lines() do
+    if line ~= "" then lines[#lines + 1] = line end
+  end
+  file:close()
+  local job_id = "-"
+  if #lines > 0 then
+    local fields = split(lines[1])
+    if fields[1] == "JOB" then
+      job_id = fields[2] or "-"
+      table.remove(lines, 1)
+    end
+  end
+  return job_id, lines
+end
+
+local function read_journal(path)
+  local file = io.open(path, "r")
+  if not file then return nil, nil end
+  local job_id = nil
+  local entries = {}
+  for line in file:lines() do
+    if job_id == nil then
+      local fields = split(line)
+      job_id = fields[1] == "JOB" and (fields[2] or "-") or "-"
+    else
+      local separator = line:find("\t", 1, true)
+      if separator then
+        local index = tonumber(line:sub(1, separator - 1))
+        if index and index > 0 then entries[index] = line:sub(separator + 1) end
+      end
+    end
+  end
+  file:close()
+  return job_id or "-", entries
+end
+
+local function open_journal(path, job_id)
+  local file = io.open(path, "w")
+  if not file then return nil end
+  file:write("JOB\t", job_id, "\n")
+  file:flush()
+  return file
+end
+
+local function append_journal(file, index, outcome)
+  if not file then return end
+  file:write(tostring(index), "\t", outcome, "\n")
+  file:flush()
+end
+
+local function journal_recovery(path, job_id, lines, name_field)
+  local journal_job, entries = read_journal(path)
+  if not journal_job then return nil end
+  if journal_job ~= job_id then
+    os.remove(path)
+    return nil
+  end
+  local outcomes = {}
+  for index, line in ipairs(lines) do
+    local outcome = entries[index]
+    if not outcome then
+      local fields = split(line)
+      outcome = "ERROR\t" .. encode(fields[name_field] or "") .. "\t桥接任务上次中断，未执行"
+    end
+    outcomes[index] = outcome
+  end
+  return outcomes
+end
+
+local function remove_orphan_journal(path)
+  local file = io.open(path, "r")
+  if file then
+    file:close()
+    os.remove(path)
+  end
+end
+
+local function track_fx_name(track, index)
+  local _, name = reaper.TrackFX_GetFXName(track, index, "")
+  return name or ""
 end
 
 local function write_state()
@@ -145,12 +226,28 @@ local function write_state()
       local guid = reaper.GetTrackGUID(track)
       local routes = {}
       local route_guids = {}
+      local send_rows = {}
       for j = 0, reaper.GetTrackNumSends(track, 0) - 1 do
         local destination = reaper.GetTrackSendInfo_Value(track, 0, j, "P_DESTTRACK")
         if destination then
           local _, destination_name = reaper.GetTrackName(destination, "")
           routes[#routes + 1] = destination_name
-          route_guids[#route_guids + 1] = reaper.GetTrackGUID(destination)
+          local destination_guid = reaper.GetTrackGUID(destination)
+          route_guids[#route_guids + 1] = destination_guid
+          local send_volume = reaper.GetTrackSendInfo_Value(track, 0, j, "D_VOL")
+          local send_mute = reaper.GetTrackSendInfo_Value(track, 0, j, "B_MUTE")
+          local send_mode = reaper.GetTrackSendInfo_Value(track, 0, j, "I_SENDMODE")
+          local send_mono = reaper.GetTrackSendInfo_Value(track, 0, j, "B_MONO")
+          local send_pan = reaper.GetTrackSendInfo_Value(track, 0, j, "D_PAN")
+          send_rows[#send_rows + 1] = {
+            destination_guid = destination_guid,
+            index = j,
+            volume = send_volume,
+            muted = send_mute ~= nil and send_mute > 0,
+            mode = send_mode and math.floor(send_mode + 0.5) or 0,
+            mono = send_mono ~= nil and send_mono > 0,
+            pan = send_pan or 0,
+          }
         end
       end
       local sends_to_master = reaper.GetMediaTrackInfo_Value(track, "B_MAINSEND") > 0
@@ -179,7 +276,14 @@ local function write_state()
         "\t", has_color, "\t", red, "\t", green, "\t", blue, "\t", depth,
         "\t", encode(table.concat(routes, " → ")), "\t", encode(table.concat(fx_names, string.char(31))),
         "\t", encode(table.concat(route_guids, string.char(31))), "\t", encode(parent_guid),
-        "\t", selected, "\t", encode(table.concat(fx_enabled, string.char(31))), "\n")
+        "\t", selected, "\t", encode(table.concat(fx_enabled, string.char(31))),
+        "\t", sends_to_master and "1" or "0", "\n")
+      for _, send_row in ipairs(send_rows) do
+        file:write("SEND\t", encode(guid), "\t", encode(send_row.destination_guid), "\t", send_row.index,
+          "\t", string.format("%.6f", send_row.volume or 1.0), "\t", send_row.muted and "1" or "0",
+          "\t", send_row.mode, "\t", send_row.mono and "1" or "0",
+          "\t", string.format("%.6f", send_row.pan or 0), "\n")
+      end
       if name:match(" MIX$") or name == "DRUM FX" then file:write("MIX\t", encode(name), "\n") end
     end
   end)
@@ -200,26 +304,57 @@ local function write_state()
   return true
 end
 
-local function write_plugin_catalog()
+local function catalog_is_usable()
+  local file = io.open(plugin_catalog_path, "r")
+  if not file then return false end
+  local header = file:read("*l") or ""
+  local fields = split(header)
+  if fields[1] ~= "CATALOG"
+      or tonumber(fields[2]) ~= bridge_protocol_version
+      or not tonumber(fields[4]) then
+    file:close()
+    return false
+  end
+  local declared = tonumber(fields[4])
+  local count = 0
+  for line in file:lines() do
+    if line:sub(1, 7) == "PLUGIN\t" then count = count + 1 end
+  end
+  file:close()
+  return count == declared
+end
+
+local function write_plugin_catalog(request_id)
+  local lines = {}
+  local index = 0
+  while true do
+    local ok, name, ident = reaper.EnumInstalledFX(index)
+    if not ok then break end
+    lines[#lines + 1] = "PLUGIN\t" .. encode(name or "") .. "\t" .. encode(ident or "") .. "\n"
+    index = index + 1
+    if index % 100 == 0 then touch_job_heartbeat() end
+  end
   return write_atomic(plugin_catalog_path, function(file)
-    file:write("CATALOG\t", bridge_protocol_version, "\n")
-    local index = 0
-    while true do
-      local ok, name, ident = reaper.EnumInstalledFX(index)
-      if not ok then break end
-      file:write("PLUGIN\t", encode(name or ""), "\t", encode(ident or ""), "\n")
-      index = index + 1
-      if index % 100 == 0 then touch_job_heartbeat() end
-    end
+    file:write("CATALOG\t", bridge_protocol_version, "\t", encode(request_id or "-"), "\t", tostring(#lines), "\n")
+    file:write(table.concat(lines))
   end)
 end
 
 local function process_plugin_catalog_request()
   local request = io.open(plugin_catalog_request_path, "r")
   if not request then return end
+  local line = request:read("*l") or ""
   request:close()
-  if write_plugin_catalog() then
-    os.remove(plugin_catalog_request_path)
+  local fields = split(line)
+  if fields[1] ~= "REFRESH" then return end
+  local request_id = fields[2] or "-"
+  if write_plugin_catalog(request_id) then
+    local check = io.open(plugin_catalog_request_path, "r")
+    if check then
+      local current = check:read("*l") or ""
+      check:close()
+      if current == line then os.remove(plugin_catalog_request_path) end
+    end
   end
 end
 
@@ -308,29 +443,52 @@ local function run_protected(name, job, report_result)
   if report_result == "import" then
     pcall(write_result, result_path, { "ERROR\t\t" .. encode(message) })
     pcall(write_import_progress, import_progress_state.completed, import_progress_state.total, "", "COMPLETE")
+    pcall(os.remove, queue_path)
+    pcall(os.remove, import_journal_path)
   elseif report_result == "track" then
     pcall(write_result, track_operations_result_path, { "ERROR\t\t" .. encode(message) })
+    pcall(os.remove, track_operations_path)
+    pcall(os.remove, track_operations_journal_path)
   end
   pcall(reaper.ShowConsoleMsg, message .. "\n")
   return false
 end
 
 local function process_track_operations()
-  local file = io.open(track_operations_path, "r")
-  if not file then return end
-  local lines = {}
-  for line in file:lines() do if line ~= "" then lines[#lines + 1] = line end end
-  file:close()
-  os.remove(track_operations_path)
-  if #lines == 0 then return end
+  local job_id, lines = read_job_file(track_operations_path)
+  if not lines then
+    remove_orphan_journal(track_operations_journal_path)
+    return
+  end
+  if #lines == 0 then
+    os.remove(track_operations_path)
+    os.remove(track_operations_journal_path)
+    return
+  end
+  local recovery = journal_recovery(track_operations_journal_path, job_id, lines, 2)
+  if recovery then
+    if write_result(track_operations_result_path, recovery) then
+      os.remove(track_operations_path)
+      os.remove(track_operations_journal_path)
+    end
+    pcall(write_state)
+    return
+  end
+  local journal = open_journal(track_operations_journal_path, job_id)
+  if not journal then return end
 
   if #lines == 1 and (split(lines[1])[1] == "UNDO" or split(lines[1])[1] == "REDO") then
     local is_redo = split(lines[1])[1] == "REDO"
     local changed = is_redo and reaper.Undo_DoRedo2(0) or (not is_redo and reaper.Undo_DoUndo2(0))
     pcall(write_state)
-    pcall(write_result, track_operations_result_path,
-      { changed and ("OK\t\t" .. (is_redo and "REDO" or "UNDO"))
-        or ("ERROR\t\t" .. (is_redo and "REDO" or "UNDO") .. "\t没有可" .. (is_redo and "重做" or "撤销") .. "的操作") })
+    local outcome = changed and ("OK\t\t" .. (is_redo and "REDO" or "UNDO"))
+      or ("ERROR\t\t" .. (is_redo and "REDO" or "UNDO") .. "\t没有可" .. (is_redo and "重做" or "撤销") .. "的操作")
+    append_journal(journal, 1, outcome)
+    journal:close()
+    if write_result(track_operations_result_path, { outcome }) then
+      os.remove(track_operations_path)
+      os.remove(track_operations_journal_path)
+    end
     return
   end
 
@@ -344,7 +502,8 @@ local function process_track_operations()
   job_undo_open = true
   reaper.PreventUIRefresh(1)
   job_ui_prevented = true
-  for _, line in ipairs(lines) do
+  for line_index, line in ipairs(lines) do
+    local outcome_start = #outcomes
     touch_job_heartbeat()
     local fields = split(line)
     local operation = fields[1]
@@ -455,8 +614,11 @@ local function process_track_operations()
       local master = reaper.GetMasterTrack(0)
       local from_index = tonumber(fields[3])
       local to_index = tonumber(fields[4])
+      local expected_name = fields[5] or ""
       local fx_count = master and reaper.TrackFX_GetCount(master) or 0
       if not from_index or not to_index or from_index < 0 or from_index >= fx_count or to_index < 0 or to_index >= fx_count then
+        outcomes[#outcomes + 1] = "ERROR\t\tMASTER_MOVE_FX\t插件位置已变化，请刷新后重试"
+      elseif expected_name ~= "" and track_fx_name(master, from_index) ~= expected_name then
         outcomes[#outcomes + 1] = "ERROR\t\tMASTER_MOVE_FX\t插件位置已变化，请刷新后重试"
       else
         reaper.TrackFX_CopyToTrack(master, from_index, master, to_index, true)
@@ -465,8 +627,11 @@ local function process_track_operations()
     elseif operation == "MASTER_REMOVE_FX" then
       local master = reaper.GetMasterTrack(0)
       local index = tonumber(fields[3])
+      local expected_name = fields[4] or ""
       local fx_count = master and reaper.TrackFX_GetCount(master) or 0
       if not index or index < 0 or index >= fx_count then
+        outcomes[#outcomes + 1] = "ERROR\t\tMASTER_REMOVE_FX\t插件位置已变化，请刷新后重试"
+      elseif expected_name ~= "" and track_fx_name(master, index) ~= expected_name then
         outcomes[#outcomes + 1] = "ERROR\t\tMASTER_REMOVE_FX\t插件位置已变化，请刷新后重试"
       else
         local removed = reaper.TrackFX_Delete(master, index)
@@ -477,8 +642,11 @@ local function process_track_operations()
       local master = reaper.GetMasterTrack(0)
       local index = tonumber(fields[3])
       local enabled = fields[4] == "1"
+      local expected_name = fields[5] or ""
       local fx_count = master and reaper.TrackFX_GetCount(master) or 0
       if not index or index < 0 or index >= fx_count then
+        outcomes[#outcomes + 1] = "ERROR\t\tMASTER_SET_FX_ENABLED\t插件位置已变化，请刷新后重试"
+      elseif expected_name ~= "" and track_fx_name(master, index) ~= expected_name then
         outcomes[#outcomes + 1] = "ERROR\t\tMASTER_SET_FX_ENABLED\t插件位置已变化，请刷新后重试"
       else
         reaper.TrackFX_SetEnabled(master, index, enabled)
@@ -523,8 +691,11 @@ local function process_track_operations()
     elseif operation == "MOVE_FX" then
       local from_index = tonumber(fields[3])
       local to_index = tonumber(fields[4])
+      local expected_name = fields[5] or ""
       local fx_count = reaper.TrackFX_GetCount(track)
       if not from_index or not to_index or from_index < 0 or from_index >= fx_count or to_index < 0 or to_index >= fx_count then
+        outcomes[#outcomes + 1] = "ERROR\t" .. encode(guid) .. "\t插件位置已变化，请刷新后重试"
+      elseif expected_name ~= "" and track_fx_name(track, from_index) ~= expected_name then
         outcomes[#outcomes + 1] = "ERROR\t" .. encode(guid) .. "\t插件位置已变化，请刷新后重试"
       else
         reaper.TrackFX_CopyToTrack(track, from_index, track, to_index, true)
@@ -565,8 +736,11 @@ local function process_track_operations()
       end
     elseif operation == "REMOVE_FX" then
       local index = tonumber(fields[3])
+      local expected_name = fields[4] or ""
       local fx_count = reaper.TrackFX_GetCount(track)
       if not index or index < 0 or index >= fx_count then
+        outcomes[#outcomes + 1] = "ERROR\t" .. encode(guid) .. "\t插件位置已变化，请刷新后重试"
+      elseif expected_name ~= "" and track_fx_name(track, index) ~= expected_name then
         outcomes[#outcomes + 1] = "ERROR\t" .. encode(guid) .. "\t插件位置已变化，请刷新后重试"
       else
         local removed = reaper.TrackFX_Delete(track, index)
@@ -576,8 +750,11 @@ local function process_track_operations()
     elseif operation == "SET_FX_ENABLED" then
       local index = tonumber(fields[3])
       local enabled = fields[4] == "1"
+      local expected_name = fields[5] or ""
       local fx_count = reaper.TrackFX_GetCount(track)
       if not index or index < 0 or index >= fx_count then
+        outcomes[#outcomes + 1] = "ERROR\t" .. encode(guid) .. "\t插件位置已变化，请刷新后重试"
+      elseif expected_name ~= "" and track_fx_name(track, index) ~= expected_name then
         outcomes[#outcomes + 1] = "ERROR\t" .. encode(guid) .. "\t插件位置已变化，请刷新后重试"
       else
         reaper.TrackFX_SetEnabled(track, index, enabled)
@@ -624,10 +801,56 @@ local function process_track_operations()
         reaper.RemoveTrackSend(track, 0, send_index)
       end
       outcomes[#outcomes + 1] = "OK\t" .. encode(guid) .. "\tCLEAR_SENDS"
+    elseif operation == "SET_SEND" then
+      local destination_guid = fields[3] or ""
+      local destination = tracks_by_guid[destination_guid]
+      local send_index = tonumber(fields[4])
+      local send_volume = tonumber(fields[5])
+      local muted = fields[6] == "1"
+      local send_mode = tonumber(fields[7])
+      local mono = fields[8] == "1"
+      local pan = tonumber(fields[9])
+      local send_count = reaper.GetTrackNumSends(track, 0)
+      local mode_valid = send_mode == 0 or send_mode == 1 or send_mode == 2 or send_mode == 3 or send_mode == 8
+      if not destination or not send_index or send_index < 0 or send_index >= send_count
+        or reaper.GetTrackSendInfo_Value(track, 0, send_index, "P_DESTTRACK") ~= destination then
+        outcomes[#outcomes + 1] = "ERROR\t" .. encode(guid) .. "\t发送位置已变化，请刷新后重试"
+      elseif not send_volume or send_volume ~= send_volume or send_volume < 0 or send_volume > 64
+        or not mode_valid or not pan or pan ~= pan or pan < -1 or pan > 1 then
+        outcomes[#outcomes + 1] = "ERROR\t" .. encode(guid) .. "\t发送设置无效"
+      else
+        local ok_volume = reaper.SetTrackSendInfo_Value(track, 0, send_index, "D_VOL", send_volume)
+        local ok_mute = reaper.SetTrackSendInfo_Value(track, 0, send_index, "B_MUTE", muted and 1 or 0)
+        local ok_mode = reaper.SetTrackSendInfo_Value(track, 0, send_index, "I_SENDMODE", send_mode)
+        local ok_mono = reaper.SetTrackSendInfo_Value(track, 0, send_index, "B_MONO", mono and 1 or 0)
+        local ok_pan = reaper.SetTrackSendInfo_Value(track, 0, send_index, "D_PAN", pan)
+        if ok_volume and ok_mute and ok_mode and ok_mono and ok_pan then
+          outcomes[#outcomes + 1] = "OK\t" .. encode(guid) .. "\tSET_SEND"
+        else
+          outcomes[#outcomes + 1] = "ERROR\t" .. encode(guid) .. "\t无法设置发送参数"
+        end
+      end
+    elseif operation == "REMOVE_SEND" then
+      local destination_guid = fields[3] or ""
+      local destination = tracks_by_guid[destination_guid]
+      local send_index = tonumber(fields[4])
+      local send_count = reaper.GetTrackNumSends(track, 0)
+      if not destination or not send_index or send_index < 0 or send_index >= send_count
+        or reaper.GetTrackSendInfo_Value(track, 0, send_index, "P_DESTTRACK") ~= destination then
+        outcomes[#outcomes + 1] = "ERROR\t" .. encode(guid) .. "\t发送位置已变化，请刷新后重试"
+      elseif reaper.RemoveTrackSend(track, 0, send_index) then
+        outcomes[#outcomes + 1] = "OK\t" .. encode(guid) .. "\tREMOVE_SEND"
+      else
+        outcomes[#outcomes + 1] = "ERROR\t" .. encode(guid) .. "\t无法移除发送"
+      end
     else
       outcomes[#outcomes + 1] = "ERROR\t" .. encode(guid or "") .. "\t未知操作"
     end
+    for i = outcome_start + 1, #outcomes do
+      append_journal(journal, line_index, outcomes[i])
+    end
   end
+  journal:close()
   reaper.PreventUIRefresh(-1)
   job_ui_prevented = false
   reaper.TrackList_AdjustWindows(false)
@@ -635,7 +858,10 @@ local function process_track_operations()
   reaper.Undo_EndBlock2(0, "ReaperPrep: 管理轨道", -1)
   job_undo_open = false
   pcall(write_state)
-  pcall(write_result, track_operations_result_path, outcomes)
+  if write_result(track_operations_result_path, outcomes) then
+    os.remove(track_operations_path)
+    os.remove(track_operations_journal_path)
+  end
 end
 
 local function track_index(target)
@@ -664,13 +890,30 @@ local function insert_media_track(item, index, color_track, folder_child)
 end
 
 local function process_queue()
-  local file = io.open(queue_path, "r")
-  if not file then return end
-  local lines = {}
-  for line in file:lines() do if line ~= "" then lines[#lines + 1] = line end end
-  file:close()
-  os.remove(queue_path)
-  if #lines == 0 then return end
+  local job_id, lines = read_job_file(queue_path)
+  if not lines then
+    remove_orphan_journal(import_journal_path)
+    return
+  end
+  if #lines == 0 then
+    os.remove(queue_path)
+    os.remove(import_journal_path)
+    return
+  end
+  local total = #lines
+  local recovery = journal_recovery(import_journal_path, job_id, lines, 2)
+  if recovery then
+    local wrote = write_result(result_path, recovery)
+    pcall(write_state)
+    pcall(write_import_progress, total, total, "", "COMPLETE")
+    if wrote then
+      os.remove(queue_path)
+      os.remove(import_journal_path)
+    end
+    return
+  end
+  local journal = open_journal(import_journal_path, job_id)
+  if not journal then return end
 
   local outcomes = {}
   local grouped = {}
@@ -678,22 +921,23 @@ local function process_queue()
   local group_labels = {}
   local unassigned = {}
   local completed = 0
-  local total = #lines
   import_progress_state.completed = 0
   import_progress_state.total = total
   write_import_progress(0, total, "", "RUNNING")
 
   local function record(outcome, item)
     outcomes[#outcomes + 1] = outcome
+    append_journal(journal, item.index, outcome)
     completed = completed + 1
     import_progress_state.completed = completed
     write_import_progress(completed, total, item.name, "RUNNING")
     touch_job_heartbeat()
   end
 
-  for _, line in ipairs(lines) do
+  for line_index, line in ipairs(lines) do
     local fields = split(line)
     local item = {
+      index = line_index,
       path = fields[1],
       name = fields[2],
       destination = fields[3] or "",
@@ -771,10 +1015,15 @@ local function process_queue()
   reaper.UpdateArrange()
   reaper.Undo_EndBlock2(0, "ReaperPrep: 导入并路由音频", -1)
   job_undo_open = false
+  journal:close()
 
-  pcall(write_result, result_path, outcomes)
+  local wrote = write_result(result_path, outcomes)
   pcall(write_state)
   pcall(write_import_progress, total, total, "", "COMPLETE")
+  if wrote then
+    os.remove(queue_path)
+    os.remove(import_journal_path)
+  end
 end
 
 local last_state_write = 0
@@ -830,7 +1079,7 @@ reaper.atexit(function()
   end
 end)
 
-pcall(write_plugin_catalog)
+if not catalog_is_usable() then pcall(write_plugin_catalog) end
 pcall(write_state)
 pcall(write_heartbeat)
 local initial_change_ok, initial_change = pcall(reaper.GetProjectStateChangeCount, 0)

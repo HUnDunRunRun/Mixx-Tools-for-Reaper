@@ -6,12 +6,18 @@ struct TooltipContent: Equatable {
     var detail: String
     var shortcut: String?
     var disabledReason: String?
+    var priority: TooltipPriority
 
-    init(title: String, detail: String, shortcut: String? = nil, disabledReason: String? = nil) {
+    init(title: String,
+         detail: String,
+         shortcut: String? = nil,
+         disabledReason: String? = nil,
+         priority: TooltipPriority) {
         self.title = title
         self.detail = detail
         self.shortcut = shortcut
         self.disabledReason = disabledReason
+        self.priority = priority
     }
 }
 
@@ -20,23 +26,50 @@ extension View {
     /// The hover sensor is independent of the control's enabled state, so disabled controls
     /// can still explain why they are unavailable.
     func mixtooltip(_ content: TooltipContent) -> some View {
-        accessibilityHint(tooltipAccessibilityHint(content))
-        .overlay {
-            TooltipHoverSensor(content: content)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
+        modifier(TooltipModifier(tooltip: content))
     }
 
-    func mixtooltip(title: String, detail: String, shortcut: String? = nil, disabledReason: String? = nil) -> some View {
-        mixtooltip(TooltipContent(title: title, detail: detail, shortcut: shortcut, disabledReason: disabledReason))
+    func mixtooltip(title: String,
+                    detail: String,
+                    shortcut: String? = nil,
+                    disabledReason: String? = nil,
+                    priority: TooltipPriority) -> some View {
+        mixtooltip(TooltipContent(
+            title: title,
+            detail: detail,
+            shortcut: shortcut,
+            disabledReason: disabledReason,
+            priority: priority
+        ))
     }
 }
 
-private func tooltipAccessibilityHint(_ content: TooltipContent) -> String {
-    var parts = [content.detail]
-    if let shortcut = content.shortcut { parts.append("快捷键：\(shortcut)") }
-    if let disabledReason = content.disabledReason { parts.append("不可用：\(disabledReason)") }
-    return parts.filter { !$0.isEmpty }.joined(separator: " ")
+private struct TooltipModifier: ViewModifier {
+    let tooltip: TooltipContent
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let presentation = TooltipPolicy.presentation(
+            priority: tooltip.priority,
+            disabledReason: tooltip.disabledReason
+        )
+        if presentation.showsTooltip {
+            let hint = TooltipPolicy.accessibilityHint(
+                priority: tooltip.priority,
+                detail: tooltip.detail,
+                shortcut: tooltip.shortcut,
+                disabledReason: tooltip.disabledReason
+            ) ?? ""
+            content
+                .accessibilityHint(hint)
+                .overlay {
+                    TooltipHoverSensor(content: tooltip)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+        } else {
+            content
+        }
+    }
 }
 
 private struct TooltipHoverSensor: NSViewRepresentable {
@@ -55,7 +88,7 @@ private struct TooltipHoverSensor: NSViewRepresentable {
 
 private final class TooltipTrackingView: NSView {
     private let source = UUID()
-    private var content = TooltipContent(title: "", detail: "")
+    private var content = TooltipContent(title: "", detail: "", priority: .none)
     private var trackingArea: NSTrackingArea?
     private var isHovering = false
 
@@ -266,7 +299,9 @@ final class TooltipCenter {
             return (panel, hostingView)
         }
 
-        let host = NSHostingView(rootView: AnyView(TooltipBubbleView(content: TooltipContent(title: "", detail: ""))))
+        let host = NSHostingView(
+            rootView: AnyView(TooltipBubbleView(content: TooltipContent(title: "", detail: "", priority: .none)))
+        )
         host.wantsLayer = true
         host.layer?.backgroundColor = NSColor.clear.cgColor
         host.translatesAutoresizingMaskIntoConstraints = true
@@ -355,31 +390,33 @@ private struct TooltipBubbleView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(content.title)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(MixxType.font(size: 12, weight: .semibold))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
-                if let shortcut = content.shortcut, !shortcut.isEmpty {
+                if content.priority != .none, let shortcut = content.shortcut, !shortcut.isEmpty {
                     Text(shortcut)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Palette.accent)
+                        .font(MixxType.font(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(MixxTheme.accent)
                         .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background(RoundedRectangle(cornerRadius: 4).fill(Palette.sidebar))
+                        .background(RoundedRectangle(cornerRadius: 4).fill(MixxTheme.sidebar))
                         .fixedSize()
                 }
             }
-            Text(content.detail)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if content.priority != .none, !content.detail.isEmpty {
+                Text(content.detail)
+                    .font(MixxType.font(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let reason = content.disabledReason, !reason.isEmpty {
                 HStack(alignment: .top, spacing: 5) {
                     Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 10))
+                        .font(MixxType.font(size: 11))
                         .foregroundStyle(.orange)
                         .padding(.top, 1)
                     Text(reason)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(MixxType.font(size: 11, weight: .medium))
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -387,7 +424,7 @@ private struct TooltipBubbleView: View {
         }
         .padding(10)
         .frame(width: 280, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 9).fill(Palette.surface))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Palette.separator, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 9).fill(MixxTheme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(MixxTheme.separator, lineWidth: 1))
     }
 }

@@ -8,12 +8,25 @@ final class ReaperPrepAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     private weak var mainWindow: NSWindow?
     let sessionModel = SessionModel()
     let uiState = AppUIState()
+    let undoRedoMenu = UndoRedoMenuModel()
     private var allowWindowClose = false
     private var isPresentingStatusMenu = false
     private var windowObserver: NSObjectProtocol?
     private var resizeObserver: NSObjectProtocol?
+    private var moveObserver: NSObjectProtocol?
     private var resizeWorkItem: DispatchWorkItem?
     private var statusSubscriptions = Set<AnyCancellable>()
+    private static let mainWindowFrameKey = "MixxTools.mainWindowFrame"
+    private static let windowLayoutMigrationKey = "MixxTools.windowLayoutMigration.v1"
+    private static let preferredWindowFrameSize = NSSize(width: 1360, height: 860)
+    private static let minimumWindowContentSize = NSSize(width: 1240, height: 760)
+    private static let compactWindowWidthThreshold: CGFloat = 1320
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // The app has its own workspace switch; native macOS window tabs would
+        // add "Show Tab Bar / Show All Tabs" without providing isolated workspaces.
+        NSWindow.allowsAutomaticWindowTabbing = false
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -35,6 +48,7 @@ final class ReaperPrepAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         }
         statusItem = item
         observeReaperStateForStatusItem()
+        observeUndoRedoMenuState()
         windowObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification,
             object: nil,
@@ -45,7 +59,10 @@ final class ReaperPrepAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
                 self?.registerMainWindow(window)
             }
         }
-        for window in NSApp.windows { registerMainWindow(window) }
+        for window in NSApp.windows {
+            window.tabbingMode = .disallowed
+            registerMainWindow(window)
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -55,6 +72,26 @@ final class ReaperPrepAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.updateStatusItemPresentation()
+                }
+            }
+            .store(in: &statusSubscriptions)
+    }
+
+    private func observeUndoRedoMenuState() {
+        sessionModel.$appUndoAvailable
+            .combineLatest(
+                sessionModel.$appUndoLabel,
+                sessionModel.$appRedoAvailable,
+                sessionModel.$appRedoLabel
+            )
+            .sink { [weak self] value in
+                MainActor.assumeIsolated {
+                    self?.undoRedoMenu.update(
+                        canUndo: value.0,
+                        undoLabel: value.1,
+                        canRedo: value.2,
+                        redoLabel: value.3
+                    )
                 }
             }
             .store(in: &statusSubscriptions)
@@ -97,8 +134,10 @@ final class ReaperPrepAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
 
     func applicationWillTerminate(_ notification: Notification) {
         sessionModel.clearRecoveryForCleanExit()
+        saveMainWindowFrame(mainWindow)
         if let windowObserver { NotificationCenter.default.removeObserver(windowObserver) }
         if let resizeObserver { NotificationCenter.default.removeObserver(resizeObserver) }
+        if let moveObserver { NotificationCenter.default.removeObserver(moveObserver) }
         resizeWorkItem?.cancel()
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
     }
@@ -150,24 +189,175 @@ final class ReaperPrepAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     }
 
     private func registerMainWindow(_ window: NSWindow) {
-        guard window.styleMask.contains(.titled), window.frame.width >= 1100 else { return }
-        let isNewMainWindow = mainWindow !== window
+        window.tabbingMode = .disallowed
+        guard MainWindowLayout.isMainWindowCandidate(
+            isSheet: window.isSheet,
+            hasSheetParent: window.sheetParent != nil,
+            isPanel: window is NSPanel,
+            isTitled: window.styleMask.contains(.titled),
+            hasParentWindow: window.parent != nil,
+            width: window.frame.width
+        ) else { return }
+        guard mainWindow !== window else {
+            configureWindowSurface(window)
+            return
+        }
         mainWindow = window
         window.delegate = self
-        if isNewMainWindow {
-            window.setFrameAutosaveName("MixxToolsMainWindow")
-            if let resizeObserver { NotificationCenter.default.removeObserver(resizeObserver) }
-            resizeObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.didResizeNotification,
-                object: window,
-                queue: .main
-            ) { [weak self, weak window] _ in
-                MainActor.assumeIsolated {
-                    self?.scheduleWindowRedraw(window)
-                }
+        window.contentMinSize = Self.minimumWindowContentSize
+        restoreOrMigrateMainWindowFrame(window)
+        if let resizeObserver { NotificationCenter.default.removeObserver(resizeObserver) }
+        resizeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResizeNotification,
+            object: window,
+            queue: .main
+        ) { [weak self, weak window] _ in
+            MainActor.assumeIsolated {
+                self?.scheduleWindowRedraw(window)
+            }
+        }
+        if let moveObserver { NotificationCenter.default.removeObserver(moveObserver) }
+        moveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: window,
+            queue: .main
+        ) { [weak self, weak window] _ in
+            MainActor.assumeIsolated {
+                self?.scheduleWindowRedraw(window)
             }
         }
         configureWindowSurface(window)
+    }
+
+    private func restoreOrMigrateMainWindowFrame(_ window: NSWindow) {
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: Self.windowLayoutMigrationKey) {
+            if let savedFrame = storedMainWindowFrame(defaults) {
+                applyMainWindowFrame(savedFrame, to: window)
+            } else {
+                applyDefaultMainWindowFrame(to: window)
+            }
+            return
+        }
+
+        let currentFrame = window.frame
+        let hadLegacyFrame = hasLegacyWindowFrameRecords(defaults)
+        if currentFrame.width < Self.compactWindowWidthThreshold {
+            let targetSize = NSSize(
+                width: Self.preferredWindowFrameSize.width,
+                height: max(currentFrame.height, Self.preferredWindowFrameSize.height)
+            )
+            let target = centeredMainWindowFrame(
+                size: targetSize,
+                on: window.screen ?? NSScreen.main,
+                minimum: minimumMainWindowFrameSize(for: window)
+            )
+            window.setFrame(target, display: false)
+        } else if hadLegacyFrame {
+            applyMainWindowFrame(currentFrame, to: window)
+        } else {
+            applyDefaultMainWindowFrame(to: window)
+        }
+
+        clearLegacyWindowFrameRecords(defaults)
+        defaults.set(true, forKey: Self.windowLayoutMigrationKey)
+        saveMainWindowFrame(window)
+    }
+
+    private func applyDefaultMainWindowFrame(to window: NSWindow) {
+        let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let frame = centeredMainWindowFrame(
+            size: Self.preferredWindowFrameSize,
+            on: screen,
+            minimum: minimumMainWindowFrameSize(for: window)
+        )
+        window.setFrame(frame, display: false)
+    }
+
+    private func applyMainWindowFrame(_ frame: NSRect, to window: NSWindow) {
+        let targetScreen = screenContaining(frame: frame, fallback: window.screen)
+        let fitted = fittedMainWindowFrame(
+            frame,
+            on: targetScreen,
+            minimum: minimumMainWindowFrameSize(for: window)
+        )
+        if !window.frame.equalTo(fitted) {
+            window.setFrame(fitted, display: false)
+        }
+    }
+
+    private func centeredMainWindowFrame(size: NSSize, on screen: NSScreen?, minimum: NSSize) -> NSRect {
+        guard let screen else { return NSRect(origin: .zero, size: size) }
+        let visible = screen.visibleFrame
+        let proposed = NSRect(
+            x: visible.midX - size.width / 2,
+            y: visible.midY - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
+        return fittedMainWindowFrame(proposed, on: screen, minimum: minimum)
+    }
+
+    private func fittedMainWindowFrame(_ frame: NSRect, on screen: NSScreen?, minimum: NSSize) -> NSRect {
+        guard let screen else { return frame }
+        let visible = screen.visibleFrame
+        let width = min(max(frame.width, min(minimum.width, visible.width)), visible.width)
+        let height = min(max(frame.height, min(minimum.height, visible.height)), visible.height)
+        let x = min(max(frame.origin.x, visible.minX), max(visible.minX, visible.maxX - width))
+        let y = min(max(frame.origin.y, visible.minY), max(visible.minY, visible.maxY - height))
+        return NSRect(x: x.rounded(.down), y: y.rounded(.down),
+                      width: width.rounded(.down), height: height.rounded(.down))
+    }
+
+    private func screenContaining(frame: NSRect, fallback: NSScreen?) -> NSScreen? {
+        if let fallback, fallback.visibleFrame.intersects(frame) { return fallback }
+        if let matching = NSScreen.screens.first(where: { $0.visibleFrame.intersects(frame) }) {
+            return matching
+        }
+        return fallback ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func minimumMainWindowFrameSize(for window: NSWindow) -> NSSize {
+        window.frameRect(forContentRect: NSRect(origin: .zero, size: Self.minimumWindowContentSize)).size
+    }
+
+    private func storedMainWindowFrame(_ defaults: UserDefaults) -> NSRect? {
+        guard let text = defaults.string(forKey: Self.mainWindowFrameKey) else { return nil }
+        let frame = NSRectFromString(text)
+        guard MainWindowLayout.isPlausibleSavedFrame(width: frame.width, height: frame.height) else {
+            return nil
+        }
+        return frame
+    }
+
+    private func saveMainWindowFrame(_ window: NSWindow?) {
+        guard let window,
+              window === mainWindow,
+              window.styleMask.contains(.titled),
+              window.styleMask.contains(.fullScreen) == false,
+              !window.isSheet,
+              window.sheetParent == nil,
+              !(window is NSPanel),
+              window.parent == nil else { return }
+        UserDefaults.standard.set(
+            NSStringFromRect(window.frame),
+            forKey: Self.mainWindowFrameKey
+        )
+    }
+
+    private func hasLegacyWindowFrameRecords(_ defaults: UserDefaults) -> Bool {
+        defaults.dictionaryRepresentation().keys.contains(where: isLegacyWindowFrameKey)
+    }
+
+    private func clearLegacyWindowFrameRecords(_ defaults: UserDefaults) {
+        for key in defaults.dictionaryRepresentation().keys where isLegacyWindowFrameKey(key) {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    private func isLegacyWindowFrameKey(_ key: String) -> Bool {
+        key.hasPrefix("NSWindow Frame ReaperPrepApp")
+            || key == "NSWindow Frame MixxToolsMainWindow"
     }
 
     private func configureWindowSurface(_ window: NSWindow) {
@@ -183,14 +373,15 @@ final class ReaperPrepAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
     }
 
     private func scheduleWindowRedraw(_ window: NSWindow?) {
-        guard let window else { return }
+        guard let window, window === mainWindow else { return }
         resizeWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak window] in
+        let work = DispatchWorkItem { [weak self, weak window] in
             guard let window, window.isVisible else { return }
             window.invalidateShadow()
             window.contentView?.needsDisplay = true
             window.contentView?.layer?.setNeedsDisplay()
             window.displayIfNeeded()
+            self?.saveMainWindowFrame(window)
         }
         resizeWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
@@ -424,7 +615,6 @@ final class ReaperPrepAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         snapshot.reaperUndoDescription = model.reaperUndoDescription
         snapshot.reaperRedoDescription = model.reaperRedoDescription
         snapshot.recentProjects = recents
-        snapshot.showTrackManager = uiState.showTrackManager
         snapshot.darkMode = model.darkMode
         snapshot.hasModalPanel = mainWindow?.attachedSheet != nil || NSApp.modalWindow != nil
         snapshot.isProjectBusy = model.isOpeningProject
@@ -504,11 +694,7 @@ final class ReaperPrepAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
         case .refreshReaperState:
             sessionModel.refreshReaperHistory()
         case .showHelp:
-            showMainWindow()
-            uiState.showHelp = true
-        case let .selectWorkspace(trackManager):
-            showMainWindow()
-            uiState.showTrackManager = trackManager
+            presentHelpGuide()
         case let .selectAppearance(dark):
             sessionModel.darkMode = dark
         case .quit:
@@ -523,15 +709,24 @@ final class ReaperPrepAppDelegate: NSObject, NSApplicationDelegate, NSWindowDele
             fallback: undo ? StatusMenuContentBuilder.undoFallbackName : StatusMenuContentBuilder.redoFallbackName
         )
         let alert = NSAlert()
-        alert.messageText = undo ? "撤销 REAPER 操作？" : "重做 REAPER 操作？"
-        alert.informativeText = (undo ? "将对 REAPER 执行撤销：" : "将对 REAPER 执行重做：")
-            + "\(description)\n\n这会修改 REAPER 当前工程。"
+        alert.messageText = undo ? "撤销 REAPER 的最近一步操作？" : "重做 REAPER 的最近一步操作？"
+        alert.informativeText = (undo
+            ? "将撤销：\(description)。REAPER 的编辑历史包含所有操作，不只本应用提交的批次。"
+            : "将重做：\(description)。REAPER 会重新执行编辑历史中的下一步。")
         alert.alertStyle = .warning
         alert.addButton(withTitle: undo ? "撤销" : "重做")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let operation: ReaperTrackCommand = undo ? .undo : .redo
         _ = model.applyTrackOperations([operation])
+    }
+
+    func presentHelpGuide() {
+        guard NSApp.modalWindow == nil,
+              mainWindow?.attachedSheet == nil,
+              !NSApp.windows.contains(where: { $0.isSheet }) else { return }
+        showMainWindow()
+        uiState.showHelp = true
     }
 
     @objc private func showMainWindow() {
@@ -559,6 +754,8 @@ struct ReaperPrepApp: App {
             ReaperPrepRootView(model: appDelegate.sessionModel, uiState: appDelegate.uiState)
         }
         .windowStyle(.automatic)
+        .defaultSize(width: 1360, height: 860)
+        .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("新建工程") { appDelegate.sessionModel.newProject() }
@@ -579,27 +776,43 @@ struct ReaperPrepApp: App {
                 Button("导入文件夹…") { appDelegate.sessionModel.importFolder() }
                     .keyboardShortcut("i", modifiers: [.command, .shift])
             }
-            UndoRedoCommands(model: appDelegate.sessionModel)
+            UndoRedoCommands(
+                state: appDelegate.undoRedoMenu,
+                undo: { appDelegate.sessionModel.undoAppOperation() },
+                redo: { appDelegate.sessionModel.redoAppOperation() }
+            )
+            HelpCommands(openHelp: { appDelegate.presentHelpGuide() })
         }
     }
 }
 
 private struct UndoRedoCommands: Commands {
-    @ObservedObject var model: SessionModel
+    @ObservedObject var state: UndoRedoMenuModel
+    let undo: () -> Void
+    let redo: () -> Void
 
     var body: some Commands {
         CommandGroup(after: .undoRedo) {
-            Button(model.appUndoAvailable ? "撤销应用操作：\(model.appUndoLabel)" : "撤销应用操作") {
-                model.undoAppOperation()
-            }
+            Button(state.snapshot.canUndo ? "撤销应用操作：\(state.snapshot.undoLabel)" : "撤销应用操作",
+                   action: undo)
             .keyboardShortcut("z", modifiers: [.command, .option])
-            .disabled(!model.appUndoAvailable)
+            .disabled(!state.snapshot.canUndo)
 
-            Button(model.appRedoAvailable ? "重做应用操作：\(model.appRedoLabel)" : "重做应用操作") {
-                model.redoAppOperation()
-            }
+            Button(state.snapshot.canRedo ? "重做应用操作：\(state.snapshot.redoLabel)" : "重做应用操作",
+                   action: redo)
             .keyboardShortcut("z", modifiers: [.command, .option, .shift])
-            .disabled(!model.appRedoAvailable)
+            .disabled(!state.snapshot.canRedo)
+        }
+    }
+}
+
+private struct HelpCommands: Commands {
+    let openHelp: () -> Void
+
+    var body: some Commands {
+        CommandGroup(replacing: .help) {
+            Button("使用指南") { openHelp() }
+                .keyboardShortcut("?", modifiers: .command)
         }
     }
 }
@@ -613,6 +826,7 @@ private struct ReaperPrepRootView: View {
             .environmentObject(model)
             .environmentObject(uiState)
             .frame(minWidth: 1240, minHeight: 760)
+            .tint(MixxTheme.accent)
             .preferredColorScheme(model.darkMode ? .dark : .light)
             .onAppear { applyAppAppearance() }
             .onChange(of: model.darkMode) { _, _ in applyAppAppearance() }

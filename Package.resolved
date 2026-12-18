@@ -1,0 +1,15 @@
+{
+  "originHash" : "def31962348a543b76fb4f83367f994f88e4d35af91ba8abf83a3a08fa37093a",
+  "pins" : [
+    {
+      "identity" : "swiftglass",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/1998code/SwiftGlass.git",
+      "state" : {
+        "revision" : "b11729993a2f4a4f11d17ee833ec05b2140400c5",
+        "version" : "26.0.1"
+      }
+    }
+  ],
+  "version" : 3
+}

@@ -5,6 +5,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import Darwin
 import os
+import CryptoKit
 
 enum PersistenceKeys {
     static let mixGroups = "MixxTools.mixGroups"
@@ -16,6 +17,7 @@ enum PersistenceKeys {
     static let favoritePlugins = "MixxTools.favoritePlugins"
     static let recentPlugins = "MixxTools.recentPlugins"
     static let recentProjects = "MixxTools.recentProjects"
+    static let batchRenamePresets = "MixxTools.batchRenamePresets"
     static let showRoutingMap = "MixxTools.showRoutingMap"
     static let syncReaperSelection = "MixxTools.syncReaperSelection"
     static let outputDevice = "ReaperPrep.outputDevice"
@@ -31,7 +33,7 @@ enum AppProjectFile {
     static let templateExtension = "mixxtemplate"
 }
 
-enum BatchRenameMode: String, CaseIterable, Identifiable {
+enum BatchRenameMode: String, CaseIterable, Identifiable, Codable {
     case prefix = "添加前缀"
     case suffix = "添加后缀"
     case replace = "查找替换"
@@ -46,7 +48,7 @@ enum BatchRenameMode: String, CaseIterable, Identifiable {
     }
 }
 
-enum BatchRenameNumberStyle: String, CaseIterable, Identifiable {
+enum BatchRenameNumberStyle: String, CaseIterable, Identifiable, Codable {
     case arabicPadded = "01"
     case arabicPlain = "1"
     case romanUpper = "I"
@@ -99,18 +101,25 @@ enum BatchRenameNumberStyle: String, CaseIterable, Identifiable {
     }
 }
 
+enum DuplicateScanPhase: Equatable {
+    case idle
+    case scanning
+    case completed
+    case cancelled
+}
+
 enum ReaperTrackCommand {
     case rename(guid: String, name: String)
     case color(guid: String, red: Int, green: Int, blue: Int)
     case clearColor(guid: String)
     case addFX(guid: String, fxName: String, alias: String = "")
-    case moveFX(guid: String, from: Int, to: Int)
-    case removeFX(guid: String, index: Int)
-    case setFXEnabled(guid: String, index: Int, enabled: Bool)
+    case moveFX(guid: String, from: Int, to: Int, expectedName: String)
+    case removeFX(guid: String, index: Int, expectedName: String)
+    case setFXEnabled(guid: String, index: Int, enabled: Bool, expectedName: String)
     case addMasterFX(fxName: String, alias: String = "")
-    case moveMasterFX(from: Int, to: Int)
-    case removeMasterFX(index: Int)
-    case setMasterFXEnabled(index: Int, enabled: Bool)
+    case moveMasterFX(from: Int, to: Int, expectedName: String)
+    case removeMasterFX(index: Int, expectedName: String)
+    case setMasterFXEnabled(index: Int, enabled: Bool, expectedName: String)
     case selectTrack(guid: String)
     case insertTrack(name: String)
     case deleteTrack(guid: String)
@@ -119,6 +128,8 @@ enum ReaperTrackCommand {
     case sendRoute(guid: String, destinationGUID: String, enabled: Bool)
     case masterSend(guid: String, enabled: Bool)
     case clearSends(guid: String)
+    case setSend(guid: String, destinationGUID: String, index: Int, volumeLinear: Double, muted: Bool, mode: Int, mono: Bool, pan: Double)
+    case removeSend(guid: String, destinationGUID: String, index: Int)
     case undo
     case redo
 
@@ -132,20 +143,20 @@ enum ReaperTrackCommand {
             return ["CLEAR_COLOR", guid].map(escapeTrackCommandField).joined(separator: "\t")
         case let .addFX(guid, fxName, alias):
             return ["ADD_FX", guid, fxName, alias].map(escapeTrackCommandField).joined(separator: "\t")
-        case let .moveFX(guid, from, to):
-            return ["MOVE_FX", guid, String(from), String(to)].map(escapeTrackCommandField).joined(separator: "\t")
-        case let .removeFX(guid, index):
-            return ["REMOVE_FX", guid, String(index)].map(escapeTrackCommandField).joined(separator: "\t")
-        case let .setFXEnabled(guid, index, enabled):
-            return ["SET_FX_ENABLED", guid, String(index), enabled ? "1" : "0"].map(escapeTrackCommandField).joined(separator: "\t")
+        case let .moveFX(guid, from, to, expectedName):
+            return ["MOVE_FX", guid, String(from), String(to), expectedName].map(escapeTrackCommandField).joined(separator: "\t")
+        case let .removeFX(guid, index, expectedName):
+            return ["REMOVE_FX", guid, String(index), expectedName].map(escapeTrackCommandField).joined(separator: "\t")
+        case let .setFXEnabled(guid, index, enabled, expectedName):
+            return ["SET_FX_ENABLED", guid, String(index), enabled ? "1" : "0", expectedName].map(escapeTrackCommandField).joined(separator: "\t")
         case let .addMasterFX(fxName, alias):
             return ["MASTER_ADD_FX", "", fxName, alias].map(escapeTrackCommandField).joined(separator: "\t")
-        case let .moveMasterFX(from, to):
-            return ["MASTER_MOVE_FX", "", String(from), String(to)].map(escapeTrackCommandField).joined(separator: "\t")
-        case let .removeMasterFX(index):
-            return ["MASTER_REMOVE_FX", "", String(index)].map(escapeTrackCommandField).joined(separator: "\t")
-        case let .setMasterFXEnabled(index, enabled):
-            return ["MASTER_SET_FX_ENABLED", "", String(index), enabled ? "1" : "0"].map(escapeTrackCommandField).joined(separator: "\t")
+        case let .moveMasterFX(from, to, expectedName):
+            return ["MASTER_MOVE_FX", "", String(from), String(to), expectedName].map(escapeTrackCommandField).joined(separator: "\t")
+        case let .removeMasterFX(index, expectedName):
+            return ["MASTER_REMOVE_FX", "", String(index), expectedName].map(escapeTrackCommandField).joined(separator: "\t")
+        case let .setMasterFXEnabled(index, enabled, expectedName):
+            return ["MASTER_SET_FX_ENABLED", "", String(index), enabled ? "1" : "0", expectedName].map(escapeTrackCommandField).joined(separator: "\t")
         case let .selectTrack(guid):
             return ["SELECT_TRACK", guid].map(escapeTrackCommandField).joined(separator: "\t")
         case let .insertTrack(name):
@@ -162,6 +173,13 @@ enum ReaperTrackCommand {
             return ["MASTER_SEND", guid, enabled ? "1" : "0"].map(escapeTrackCommandField).joined(separator: "\t")
         case let .clearSends(guid):
             return ["CLEAR_SENDS", guid].map(escapeTrackCommandField).joined(separator: "\t")
+        case let .setSend(guid, destinationGUID, index, volumeLinear, muted, mode, mono, pan):
+            return ["SET_SEND", guid, destinationGUID, String(index), String(volumeLinear),
+                    muted ? "1" : "0", String(mode), mono ? "1" : "0", String(pan)]
+                .map(escapeTrackCommandField).joined(separator: "\t")
+        case let .removeSend(guid, destinationGUID, index):
+            return ["REMOVE_SEND", guid, destinationGUID, String(index)]
+                .map(escapeTrackCommandField).joined(separator: "\t")
         case .undo:
             return "UNDO"
         case .redo:
@@ -211,7 +229,10 @@ final class SessionModel: ObservableObject {
     // while restoring a minimized window in the same process does not.
     var hasPresentedWelcomeThisLaunch = false
     @Published var assets: [AudioAsset] = [] {
-        didSet { markProjectDirty() }
+        didSet {
+            markProjectDirty()
+            handleAssetIDChange()
+        }
     }
     @Published var groups: [MixGroup] = SessionModel.loadStored(
         [MixGroup].self,
@@ -261,8 +282,17 @@ final class SessionModel: ObservableObject {
         [String].self, key: PersistenceKeys.recentPlugins, defaultValue: []
     )
     @Published private(set) var pluginVendorDisplayNames: [String: String] = [:]
+    @Published private(set) var pluginCatalogRefresh = PluginCatalogRefreshState()
+    private(set) var pluginCatalogIndex = PluginCatalogIndex()
     @Published var recentActivity: [String] = []
     @Published var fxChainPresets: [FXChainPreset] = SessionModel.loadStored([FXChainPreset].self, key: PersistenceKeys.fxChainPresets, defaultValue: [])
+    @Published var batchRenamePresets: [BatchRenamePreset] = SessionModel.loadStored(
+        [BatchRenamePreset].self,
+        key: PersistenceKeys.batchRenamePresets,
+        defaultValue: []
+    ) {
+        didSet { store(batchRenamePresets, key: PersistenceKeys.batchRenamePresets) }
+    }
     @Published var audioTagRules: [AudioTagRule] = SessionModel.loadStored([AudioTagRule].self, key: PersistenceKeys.audioTagRules, defaultValue: []) {
         didSet { markProjectDirty() }
     }
@@ -300,6 +330,12 @@ final class SessionModel: ObservableObject {
     @Published var reaperUndoDescription = ""
     @Published var reaperRedoDescription = ""
     @Published private(set) var masterBus = MasterBusSnapshot()
+    @Published private(set) var duplicateScanPhase: DuplicateScanPhase = .idle
+    @Published private(set) var duplicateGroups: [MaterialDuplicateGroup] = []
+    @Published private(set) var duplicateScanCompleted = 0
+    @Published private(set) var duplicateScanTotal = 0
+    @Published private(set) var duplicateScanFailed = 0
+    @Published private(set) var duplicateScanCurrentFile = ""
     /// Colors applied during this process run. Session-only: never persisted.
     @Published private(set) var recentTrackColors: [TrackColorValue] = []
     private var engine: AVAudioEngine?
@@ -311,6 +347,9 @@ final class SessionModel: ObservableObject {
     private var projectLoadTask: Task<Void, Never>?
     private var missingRelinkTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
+    private var duplicateScanTask: Task<Void, Never>?
+    private var duplicateScanToken = UUID()
+    private var duplicateScanAssetIDs: Set<UUID> = []
     private var isApplyingProject = false
     private var hasCheckedRecovery = false
     private var hasUnresolvedRecovery = false
@@ -335,6 +374,11 @@ final class SessionModel: ObservableObject {
         let size: Int
     }
 
+    private struct DuplicateScanEntry: Sendable {
+        let id: UUID
+        let url: URL
+    }
+
     private struct AppUndoSnapshot {
         let label: String
         let assets: [AudioAsset]
@@ -351,6 +395,32 @@ final class SessionModel: ObservableObject {
     private var appRedoStack: [AppUndoSnapshot] = []
     private let appUndoLimit = 30
     private let recoveryEnabled = ProcessInfo.processInfo.environment["REAPERPREP_DISABLE_RECOVERY"] != "1"
+
+    struct TrackSendSnapshot: Identifiable, Hashable {
+        let index: Int
+        let destinationGUID: String
+        let volumeLinear: Double
+        let isMuted: Bool
+        let mode: Int
+        let isMono: Bool
+        let pan: Double
+        var id: String { "\(index)|\(destinationGUID)" }
+
+        var gainDB: Double {
+            volumeLinear <= 0 ? -120 : 20 * log10(volumeLinear)
+        }
+
+        var modeTitle: String {
+            switch mode {
+            case 0: return "推子后（声像后）"
+            case 1: return "Pre-Fader (Pre-FX)"
+            case 2: return "推子前（旧）"
+            case 3: return "推子前（效果后）"
+            case 8: return "Pre-Receive (media and monitoring only)"
+            default: return "模式 \(mode)"
+            }
+        }
+    }
 
     struct TrackSnapshot: Identifiable, Hashable {
         let index: Int
@@ -370,6 +440,7 @@ final class SessionModel: ObservableObject {
         let fxNames: [String]
         var fxEnabled: [Bool] = []
         var isSelected: Bool = false
+        var sends: [TrackSendSnapshot] = []
         var id: String { guid }
 
         /// Folder children send to their parent, not to the master bus. The
@@ -394,7 +465,7 @@ final class SessionModel: ObservableObject {
         var isEmpty: Bool { fxNames.isEmpty }
     }
 
-    struct BatchRenameRule: Equatable {
+    struct BatchRenameRule: Hashable, Codable {
         static let allowedStartRange = 1...9999
 
         var mode: BatchRenameMode = .prefix
@@ -440,10 +511,10 @@ final class SessionModel: ObservableObject {
 
         func validationError(for tracks: [TrackSnapshot]) -> String? {
             guard !tracks.isEmpty else { return "请先勾选轨道" }
+            if let structuralError = structuralValidationError() {
+                return structuralError
+            }
             if mode.usesNumbering {
-                guard Self.allowedStartRange.contains(start) else {
-                    return "起始序号必须在 1 到 9999 之间"
-                }
                 let (last, overflow) = start.addingReportingOverflow(max(0, tracks.count - 1))
                 if overflow || last > Self.allowedStartRange.upperBound {
                     return "编号超过上限 9999，请减小起始序号"
@@ -465,12 +536,33 @@ final class SessionModel: ObservableObject {
             return nil
         }
 
+        /// Checks that do not depend on the tracks being renamed, so a preset
+        /// can be saved even while the selection is empty or temporarily changed.
+        func structuralValidationError() -> String? {
+            if mode.usesNumbering {
+                guard Self.allowedStartRange.contains(start) else {
+                    return "起始序号必须在 1 到 9999 之间"
+                }
+            }
+            if mode == .uniform
+                && uniformName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "统一名称不能为空"
+            }
+            return nil
+        }
+
         private var resolvedStart: Int { max(1, start) }
 
         private func sequenceNumber(_ ordinal: Int) -> String {
             let (value, overflow) = resolvedStart.addingReportingOverflow(ordinal)
             return numberStyle.numberText(for: overflow ? Int.max : value)
         }
+    }
+
+    struct BatchRenamePreset: Identifiable, Hashable, Codable {
+        let id: UUID
+        var name: String
+        var rule: BatchRenameRule
     }
 
     struct PluginSnapshot: Identifiable, Hashable {
@@ -619,6 +711,84 @@ final class SessionModel: ObservableObject {
         }
     }
 
+    /// Precomputed plugin-library views. The catalog is small enough to keep in
+    /// memory, but rebuilding vendor groups and lowercased search keys on every
+    /// SwiftUI body evaluation adds noticeable latency with thousands of plugins.
+    struct PluginCatalogIndex: Equatable, Sendable {
+        struct SearchFields: Equatable, Sendable {
+            let name: String
+            let ident: String
+            let vendor: String
+        }
+
+        static let formatFilters = ["全部", "VST3", "VST", "AU", "JS", "CLAP", "DX", "乐器", "其他"]
+
+        let plugins: [PluginSnapshot]
+        let pluginsByID: [String: PluginSnapshot]
+        let searchFields: [String: SearchFields]
+        let pluginsByFormat: [String: [PluginSnapshot]]
+        let vendorsByFormat: [String: [String]]
+
+        init(plugins: [PluginSnapshot] = [], vendorNames: [String: String] = [:]) {
+            self.plugins = plugins
+            var byID: [String: PluginSnapshot] = [:]
+            var fields: [String: SearchFields] = [:]
+            for plugin in plugins {
+                byID[plugin.id] = plugin
+                fields[plugin.id] = SearchFields(
+                    name: plugin.fxName.lowercased(),
+                    ident: plugin.ident.lowercased(),
+                    vendor: plugin.vendorDisplayName.lowercased()
+                )
+            }
+            pluginsByID = byID
+            searchFields = fields
+
+            var byFormat: [String: [PluginSnapshot]] = [:]
+            for filter in Self.formatFilters {
+                let selection: [PluginSnapshot]
+                switch filter {
+                case "全部": selection = plugins
+                case "乐器": selection = plugins.filter(\.isInstrument)
+                case "其他": selection = plugins.filter { $0.format == "FX" }
+                default: selection = plugins.filter { $0.format == filter }
+                }
+                byFormat[filter] = selection
+            }
+            pluginsByFormat = byFormat
+
+            var vendorTables: [String: [String]] = [:]
+            for filter in Self.formatFilters {
+                let base = byFormat[filter] ?? []
+                var counts: [String: [String: Int]] = [:]
+                for plugin in base {
+                    let display = vendorNames[plugin.id] ?? plugin.vendorDisplayName
+                    counts[display.lowercased(), default: [:]][display, default: 0] += 1
+                }
+                let vendors = counts.values.compactMap { entries -> String? in
+                    entries.max { lhs, rhs in
+                        if lhs.value != rhs.value { return lhs.value < rhs.value }
+                        return lhs.key > rhs.key
+                    }?.key
+                }.sorted { lhs, rhs in
+                    if lhs == PluginSnapshot.unknownVendor { return false }
+                    if rhs == PluginSnapshot.unknownVendor { return true }
+                    return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+                }
+                vendorTables[filter] = vendors
+            }
+            vendorsByFormat = vendorTables
+        }
+
+        func plugins(for filter: String) -> [PluginSnapshot] {
+            pluginsByFormat[filter] ?? plugins
+        }
+
+        func vendors(for filter: String) -> [String] {
+            vendorsByFormat[filter] ?? []
+        }
+    }
+
     private static let maxTagAssignmentHistory = 300
 
     static let defaultGroups: [MixGroup] = [
@@ -642,20 +812,32 @@ final class SessionModel: ObservableObject {
         MixGroup(id: "FXS MIX", name: "FXS MIX")
     ]
 
-    /// Names used by older defaults/templates. Loading an old template maps
-    /// these onto the current canonical groups instead of adding duplicates.
-    private static let legacyGroupNames: [String: String] = [
-        "OH MIX": "OVERHEAD MIX",
-        "A PIANO MIX": "ACOUSTIC PIANO MIX",
-        "ROOM MIX": "DR ROOM MIX"
-    ]
-
     var selectedAsset: AudioAsset? { assets.first(where: { $0.id == selectedID }) }
 
     private func markProjectDirty() {
         guard !isApplyingProject else { return }
         if !projectDirty { projectDirty = true }
         scheduleRecoverySave()
+    }
+
+    private func handleAssetIDChange() {
+        let ids = Set(assets.map(\.id))
+        guard ids != duplicateScanAssetIDs else { return }
+        invalidateDuplicateScan(assetIDs: ids)
+    }
+
+    private func invalidateDuplicateScan(assetIDs: Set<UUID>? = nil) {
+        duplicateScanTask?.cancel()
+        duplicateScanTask = nil
+        duplicateScanToken = UUID()
+        if let assetIDs { duplicateScanAssetIDs = assetIDs }
+        guard duplicateScanPhase != .idle else { return }
+        duplicateScanPhase = .idle
+        duplicateGroups = []
+        duplicateScanCompleted = 0
+        duplicateScanTotal = 0
+        duplicateScanFailed = 0
+        duplicateScanCurrentFile = ""
     }
 
     // MARK: - App-local undo / redo
@@ -793,11 +975,7 @@ final class SessionModel: ObservableObject {
     }
 
     func resolvedGroupID(_ id: String) -> String? {
-        if groups.contains(where: { $0.id == id }) { return id }
-        if let canonical = Self.legacyGroupNames[id], groups.contains(where: { $0.id == canonical }) {
-            return canonical
-        }
-        return nil
+        AudioTagMatcher.resolveGroupID(id, in: groups)
     }
 
     static func isMixTrackName(_ name: String) -> Bool {
@@ -813,17 +991,13 @@ final class SessionModel: ObservableObject {
         Self.defaultGroups.contains(where: { $0.id == group.id })
     }
 
-    private func groupTagCategory(_ group: MixGroup) -> AudioTagCategory? {
-        AudioAsset.groupCategory(group.name) ?? AudioAsset.groupCategory(group.id)
-    }
-
     func tagRuleGroupName(_ group: String) -> String {
         if let id = resolvedGroupID(group) { return groupName(forID: id) ?? id }
         return group
     }
 
     private func historyTagName(_ tag: String) -> String {
-        tag == AudioAsset.unassignedTag ? "未分配" : (groupName(forID: tag) ?? tag)
+        tag == AudioAsset.unassignedTag ? "未分配素材" : (groupName(forID: tag) ?? tag)
     }
 
     private func recordTagAssignment(asset: AudioAsset, fromTag: String, toTag: String,
@@ -959,7 +1133,7 @@ final class SessionModel: ObservableObject {
             assets[index].tag = AudioAsset.unassignedTag
             recordTagAssignment(asset: assets[index], fromTag: oldTag, toTag: AudioAsset.unassignedTag,
                                 source: .automatic, note: "删除 Mix 分组",
-                                fromName: removedNames[oldTag], toName: "未分配")
+                                fromName: removedNames[oldTag], toName: "未分配素材")
         }
         audioTagRules.removeAll { ids.contains($0.group) }
         store(audioTagRules, key: PersistenceKeys.audioTagRules)
@@ -999,6 +1173,45 @@ final class SessionModel: ObservableObject {
         store(fxChainPresets, key: PersistenceKeys.fxChainPresets)
     }
 
+    func batchRenamePreset(named name: String) -> BatchRenamePreset? {
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return batchRenamePresets.first {
+            $0.name.localizedCaseInsensitiveCompare(cleaned) == .orderedSame
+        }
+    }
+
+    @discardableResult
+    func saveBatchRenamePreset(name: String, rule: BatchRenameRule) -> Bool {
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            status = "预设名称不能为空"
+            return false
+        }
+        if let error = rule.structuralValidationError() {
+            status = "无法保存命名预设：\(error)"
+            return false
+        }
+        if let index = batchRenamePresets.firstIndex(where: {
+            $0.name.localizedCaseInsensitiveCompare(cleaned) == .orderedSame
+        }) {
+            let id = batchRenamePresets[index].id
+            batchRenamePresets[index] = BatchRenamePreset(id: id, name: cleaned, rule: rule)
+            status = "已更新命名预设：\(cleaned)"
+        } else {
+            batchRenamePresets.insert(
+                BatchRenamePreset(id: UUID(), name: cleaned, rule: rule),
+                at: 0
+            )
+            status = "已保存命名预设：\(cleaned)"
+        }
+        return true
+    }
+
+    func deleteBatchRenamePreset(_ preset: BatchRenamePreset) {
+        batchRenamePresets.removeAll { $0.id == preset.id }
+        status = "已删除命名预设：\(preset.name)"
+    }
+
     func addAudioTagRule(keyword: String, group: String) {
         let cleaned = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, let groupID = resolvedGroupID(group) else { return }
@@ -1033,39 +1246,32 @@ final class SessionModel: ObservableObject {
 
     /// Best current group for a filename. User rules win; otherwise the
     /// filename category is matched against the groups currently in the app,
-    /// preferring groups that exist in REAPER and have a similar name.
+    /// preferring groups that exist in REAPER and have a similar name. The
+    /// returned ID is unchanged from earlier versions; confidence is derived
+    /// separately and never persisted.
     func autoTag(for filename: String) -> String? {
-        let folded = filename.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-        if let rule = audioTagRules.first(where: { $0.enabled && folded.localizedCaseInsensitiveContains($0.keyword) }),
-           let id = resolvedGroupID(rule.group) {
-            return id
-        }
-        guard let category = AudioAsset.tagCategory(for: filename) else { return nil }
-        return bestGroup(for: category, filename: filename)?.id
+        autoMatchResult(for: filename)?.groupID
     }
 
-    private func bestGroup(for category: AudioTagCategory, filename: String) -> MixGroup? {
-        let candidates = groups.enumerated().filter { groupTagCategory($0.element) == category }
-        guard !candidates.isEmpty else { return nil }
-        let fileTokens = AudioAsset.matchTokens(filename)
-        let genericEffectTokens: Set<String> = ["fx", "fxs", "sfx", "effect", "effects"]
-        func score(_ group: MixGroup) -> Int {
-            var value = 0
-            if detectedReaperMixNames.contains(where: { MixGroupName.same($0, group.name) }) { value += 10 }
-            if group.id == category.canonicalGroupName { value += 3 }
-            for token in fileTokens.intersection(AudioAsset.matchTokens(group.name)) {
-                // "FX" alone should stay on the generic FX bus, while a named
-                // return such as PLATE MIX / H3000 MIX wins by its own token.
-                value += genericEffectTokens.contains(token) ? 1 : 4
-            }
-            return value
-        }
-        var best: (offset: Int, group: MixGroup, score: Int)?
-        for (offset, group) in candidates {
-            let value = score(group)
-            if best == nil || value > (best?.score ?? Int.min) { best = (offset, group, value) }
-        }
-        return best?.group
+    /// Resolve a filename to a group and its evidence. The assignment matches
+    /// `autoTag(for:)`; a nil result means no candidate MIX (unassigned).
+    func autoMatchResult(for filename: String) -> AudioMatchResult? {
+        AudioTagMatcher.resolve(
+            filename: filename,
+            rules: audioTagRules,
+            groups: groups,
+            detectedReaperMixNames: detectedReaperMixNames
+        )
+    }
+
+    /// Confidence is shown only for assets still owned by automatic matching
+    /// and pointing at the group the current resolver would choose. Manual
+    /// tags, explicitly unassigned files and stale tags have no confidence.
+    func autoMatchResult(for asset: AudioAsset) -> AudioMatchResult? {
+        guard asset.isAutoTagged, asset.tag != AudioAsset.unassignedTag else { return nil }
+        guard let result = autoMatchResult(for: asset.baseName),
+              result.groupID == asset.tag else { return nil }
+        return result
     }
 
     /// Re-evaluate tags for assets that were tagged automatically. Manual tags
@@ -1131,6 +1337,25 @@ final class SessionModel: ObservableObject {
         }
     }
 
+    static func trackSendSnapshot(from fields: [String]) -> (sourceGUID: String, send: TrackSendSnapshot)? {
+        guard fields.first == "SEND", fields.count >= 9 else { return nil }
+        let sourceGUID = fields[1]
+        let destinationGUID = fields[2]
+        guard !sourceGUID.isEmpty, !destinationGUID.isEmpty, let index = Int(fields[3]) else { return nil }
+        return (
+            sourceGUID,
+            TrackSendSnapshot(
+                index: index,
+                destinationGUID: destinationGUID,
+                volumeLinear: Double(fields[4]) ?? 1,
+                isMuted: fields[5] == "1",
+                mode: Int(fields[6]) ?? 0,
+                isMono: fields[7] == "1",
+                pan: Double(fields[8]) ?? 0
+            )
+        )
+    }
+
     func applyFXChainPresetToMaster(_ preset: FXChainPreset) -> Bool {
         let commands = Self.masterPresetCommands(for: preset)
         guard !commands.isEmpty else { status = "预设没有可插入的 FX"; return false }
@@ -1154,7 +1379,9 @@ final class SessionModel: ObservableObject {
             status = "MASTER 插件位置已变化，请刷新后重试"
             return false
         }
-        return applyTrackOperations([.moveMasterFX(from: from, to: to)])
+        return applyTrackOperations([
+            .moveMasterFX(from: from, to: to, expectedName: masterBus.fxNames[from])
+        ])
     }
 
     @discardableResult
@@ -1163,7 +1390,9 @@ final class SessionModel: ObservableObject {
             status = "MASTER 插件位置已变化，请刷新后重试"
             return false
         }
-        return applyTrackOperations([.removeMasterFX(index: index)])
+        return applyTrackOperations([
+            .removeMasterFX(index: index, expectedName: masterBus.fxNames[index])
+        ])
     }
 
     @discardableResult
@@ -1172,13 +1401,15 @@ final class SessionModel: ObservableObject {
             status = "MASTER 插件位置已变化，请刷新后重试"
             return false
         }
-        return applyTrackOperations([.setMasterFXEnabled(index: index, enabled: enabled)])
+        return applyTrackOperations([
+            .setMasterFXEnabled(index: index, enabled: enabled, expectedName: masterBus.fxNames[index])
+        ])
     }
 
     @discardableResult
     func setAllMasterFX(enabled: Bool) -> Bool {
         let commands = masterBus.fxNames.indices.map {
-            ReaperTrackCommand.setMasterFXEnabled(index: $0, enabled: enabled)
+            ReaperTrackCommand.setMasterFXEnabled(index: $0, enabled: enabled, expectedName: masterBus.fxNames[$0])
         }
         guard !commands.isEmpty else { status = "MASTER 没有 FX"; return false }
         return applyTrackOperations(commands)
@@ -1195,7 +1426,7 @@ final class SessionModel: ObservableObject {
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return false }
         let commands = masterBus.fxNames.indices.reversed().map {
-            ReaperTrackCommand.removeMasterFX(index: $0)
+            ReaperTrackCommand.removeMasterFX(index: $0, expectedName: masterBus.fxNames[$0])
         }
         return applyTrackOperations(commands)
     }
@@ -1255,7 +1486,7 @@ final class SessionModel: ObservableObject {
     func setAllFX(enabled: Bool, on tracks: [TrackSnapshot]) -> Bool {
         let commands = tracks.flatMap { track in
             track.fxNames.indices.map {
-                ReaperTrackCommand.setFXEnabled(guid: track.guid, index: $0, enabled: enabled)
+                ReaperTrackCommand.setFXEnabled(guid: track.guid, index: $0, enabled: enabled, expectedName: track.fxNames[$0])
             }
         }
         guard !commands.isEmpty else { status = "所选轨道没有 FX"; return false }
@@ -1276,7 +1507,7 @@ final class SessionModel: ObservableObject {
         guard alert.runModal() == .alertFirstButtonReturn else { return false }
         let commands = targets.flatMap { track in
             track.fxNames.indices.reversed().map {
-                ReaperTrackCommand.removeFX(guid: track.guid, index: $0)
+                ReaperTrackCommand.removeFX(guid: track.guid, index: $0, expectedName: track.fxNames[$0])
             }
         }
         return applyTrackOperations(commands)
@@ -1285,13 +1516,28 @@ final class SessionModel: ObservableObject {
     @discardableResult
     func removeFX(_ track: TrackSnapshot, index: Int) -> Bool {
         guard track.fxNames.indices.contains(index) else { return false }
-        return applyTrackOperations([.removeFX(guid: track.guid, index: index)])
+        return applyTrackOperations([
+            .removeFX(guid: track.guid, index: index, expectedName: track.fxNames[index])
+        ])
     }
 
     @discardableResult
     func setFXEnabled(_ track: TrackSnapshot, index: Int, enabled: Bool) -> Bool {
         guard track.fxNames.indices.contains(index) else { return false }
-        return applyTrackOperations([.setFXEnabled(guid: track.guid, index: index, enabled: enabled)])
+        return applyTrackOperations([
+            .setFXEnabled(guid: track.guid, index: index, enabled: enabled, expectedName: track.fxNames[index])
+        ])
+    }
+
+    @discardableResult
+    func moveFX(_ track: TrackSnapshot, from: Int, to: Int) -> Bool {
+        guard from != to, track.fxNames.indices.contains(from), track.fxNames.indices.contains(to) else {
+            status = "插件位置已变化，请刷新后重试"
+            return false
+        }
+        return applyTrackOperations([
+            .moveFX(guid: track.guid, from: from, to: to, expectedName: track.fxNames[from])
+        ])
     }
 
     @discardableResult
@@ -1422,6 +1668,18 @@ final class SessionModel: ObservableObject {
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return false }
         return applyTrackOperations(targets.map { .clearSends(guid: $0.guid) })
+    }
+
+    @discardableResult
+    func setSendInfo(guid: String, destinationGUID: String, index: Int, volumeLinear: Double,
+                     muted: Bool, mode: Int, mono: Bool, pan: Double) -> Bool {
+        applyTrackOperations([.setSend(guid: guid, destinationGUID: destinationGUID, index: index,
+                                        volumeLinear: volumeLinear, muted: muted, mode: mode, mono: mono, pan: pan)])
+    }
+
+    @discardableResult
+    func removeSend(guid: String, destinationGUID: String, index: Int) -> Bool {
+        applyTrackOperations([.removeSend(guid: guid, destinationGUID: destinationGUID, index: index)])
     }
 
     @discardableResult
@@ -1820,7 +2078,8 @@ final class SessionModel: ObservableObject {
         playerNode = nil; engine = nil; playingFile = nil; playbackGainUnit = nil
         playback.playingID = asset.id; playback.isPlaying = false
         playback.previewGainDB = 0
-        playbackPosition.currentTime = min(max(0, offset), asset.duration)
+        let startOffset = min(max(0, offset), asset.duration)
+        playbackPosition.currentTime = startOffset
         Task { @MainActor in
             do {
                 guard playback.playingID == asset.id, playbackRequestID == requestID else { return }
@@ -1847,7 +2106,7 @@ final class SessionModel: ObservableObject {
                 }
                 audioEngine.prepare()
                 try audioEngine.start()
-                let startFrame = AVAudioFramePosition(min(Double(file.length), max(0, offset * file.processingFormat.sampleRate)))
+                let startFrame = AVAudioFramePosition(min(Double(file.length), max(0, startOffset * file.processingFormat.sampleRate)))
                 let remaining = max(0, file.length - startFrame)
                 guard remaining > 0 else {
                     playback.isPreparing = false
@@ -1902,7 +2161,7 @@ final class SessionModel: ObservableObject {
             var existingFolded = Set(groups.flatMap { [MixGroupName.folded($0.id), MixGroupName.folded($0.name)] })
             var added = 0
             for group in found {
-                let canonical = Self.legacyGroupNames.first {
+                let canonical = AudioTagMatcher.legacyGroupAliases.first {
                     MixGroupName.same($0.key, group.name)
                 }?.value ?? group.name
                 let folded = MixGroupName.folded(canonical)
@@ -1936,7 +2195,7 @@ final class SessionModel: ObservableObject {
         for asset in assets {
             rows.append([
                 "ASSET", asset.filename, asset.url.path, asset.tag,
-                groupName(forID: asset.tag) ?? (asset.tag == AudioAsset.unassignedTag ? "未分配" : asset.tag),
+                groupName(forID: asset.tag) ?? (asset.tag == AudioAsset.unassignedTag ? "未分配素材" : asset.tag),
                 String(asset.channels), String(format: "%.3f", asset.duration),
                 String(format: "%.1f", asset.sampleRate),
                 asset.integratedLUFS.map { String(format: "%.1f", $0) } ?? "",
@@ -1948,7 +2207,7 @@ final class SessionModel: ObservableObject {
             rows.append([
                 "MISSING", URL(fileURLWithPath: record.path).lastPathComponent, record.path,
                 record.tag,
-                groupName(forID: record.tag) ?? (record.tag == AudioAsset.unassignedTag ? "未分配" : record.tag),
+                groupName(forID: record.tag) ?? (record.tag == AudioAsset.unassignedTag ? "未分配素材" : record.tag),
                 "", "", "", "", "", "", "", "", ""
             ])
         }
@@ -2639,6 +2898,150 @@ final class SessionModel: ObservableObject {
         return selected.count
     }
 
+    func scanDuplicateContent() {
+        guard !isImporting, !isOpeningProject, !isRelinkingMissingAssets else {
+            status = "请等待当前操作完成后再检测重复内容"
+            return
+        }
+        guard duplicateScanPhase != .scanning else { return }
+        let entries = assets.map { DuplicateScanEntry(id: $0.id, url: $0.url) }
+        guard !entries.isEmpty else {
+            status = "请先导入音频素材"
+            return
+        }
+
+        invalidateDuplicateScan()
+        let token = UUID()
+        duplicateScanToken = token
+        duplicateScanAssetIDs = Set(entries.map(\.id))
+        duplicateGroups = []
+        duplicateScanCompleted = 0
+        duplicateScanTotal = entries.count
+        duplicateScanFailed = 0
+        duplicateScanCurrentFile = ""
+        duplicateScanPhase = .scanning
+        let progress: @Sendable (Int, Int, String) async -> Void = { [weak self] completed, failed, filename in
+            await self?.updateDuplicateScanProgress(
+                token: token,
+                completed: completed,
+                failed: failed,
+                filename: filename
+            )
+        }
+        duplicateScanTask = Task { [weak self] in
+            let result = await Self.hashAudioFiles(entries, progress: progress)
+            guard !Task.isCancelled, let self, self.duplicateScanToken == token else { return }
+            self.finishDuplicateScan(token: token, entries: entries, result: result)
+        }
+    }
+
+    func cancelDuplicateScan() {
+        guard duplicateScanPhase == .scanning else { return }
+        duplicateScanTask?.cancel()
+        duplicateScanTask = nil
+        duplicateScanToken = UUID()
+        duplicateScanPhase = .cancelled
+        duplicateScanCurrentFile = ""
+        duplicateGroups = []
+        status = "已取消重复内容检测"
+    }
+
+    @discardableResult
+    func removeDuplicateAssets(in group: MaterialDuplicateGroup, keeping keepID: UUID) -> Int {
+        guard !isOpeningProject, !isImporting, !isRelinkingMissingAssets else {
+            status = "请等待当前操作完成后再移除重复素材"
+            return 0
+        }
+        guard assets.contains(where: { $0.id == keepID }) else {
+            status = "要保留的素材已不在列表中"
+            return 0
+        }
+        let ids = Set(group.assetIDs)
+        let selected = assets.filter { ids.contains($0.id) && $0.id != keepID }
+        guard !selected.isEmpty else {
+            status = "这一组没有可移除的重复项"
+            return 0
+        }
+        let undo = makeAppUndoSnapshot(label: "移除重复素材 \(selected.count) 条")
+        for asset in selected { removeAssetInternal(asset) }
+        pushAppUndo(undo)
+        status = "已移除 \(selected.count) 条重复素材（保留 1 条，不删除磁盘文件）"
+        return selected.count
+    }
+
+    private func updateDuplicateScanProgress(
+        token: UUID,
+        completed: Int,
+        failed: Int,
+        filename: String
+    ) {
+        guard token == duplicateScanToken, duplicateScanPhase == .scanning else { return }
+        duplicateScanCompleted = completed
+        duplicateScanFailed = failed
+        duplicateScanCurrentFile = filename
+    }
+
+    private func finishDuplicateScan(
+        token: UUID,
+        entries: [DuplicateScanEntry],
+        result: (hashes: [UUID: String], failed: Int)
+    ) {
+        guard token == duplicateScanToken, duplicateScanPhase == .scanning else { return }
+        let orderedIDs = entries.map(\.id)
+        duplicateGroups = MaterialDuplicateGrouping.groups(
+            from: result.hashes,
+            orderedIDs: orderedIDs
+        )
+        duplicateScanCompleted = entries.count
+        duplicateScanFailed = result.failed
+        duplicateScanCurrentFile = ""
+        duplicateScanPhase = .completed
+        duplicateScanTask = nil
+        if duplicateGroups.isEmpty {
+            status = result.failed > 0
+                ? "内容检测完成：没有发现完全相同的文件（\(result.failed) 个无法读取）"
+                : "内容检测完成：没有发现完全相同的文件"
+        } else {
+            status = "发现 \(duplicateGroups.count) 组内容相同的文件"
+        }
+    }
+
+    private nonisolated static func hashAudioFiles(
+        _ entries: [DuplicateScanEntry],
+        progress: @escaping @Sendable (Int, Int, String) async -> Void
+    ) async -> (hashes: [UUID: String], failed: Int) {
+        var hashes: [UUID: String] = [:]
+        var failed = 0
+        var completed = 0
+        for entry in entries {
+            if Task.isCancelled { break }
+            let name = entry.url.lastPathComponent
+            await progress(completed, failed, name)
+            if let hash = sha256Hex(of: entry.url) {
+                hashes[entry.id] = hash
+            } else {
+                failed += 1
+            }
+            completed += 1
+        }
+        return (hashes, failed)
+    }
+
+    private nonisolated static func sha256Hex(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        do {
+            while let data = try handle.read(upToCount: 262_144), !data.isEmpty {
+                if Task.isCancelled { return nil }
+                hasher.update(data: data)
+            }
+        } catch {
+            return nil
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     func installBridge() {
         guard let source = Self.bridgeScriptURL() else {
             status = "找不到随应用提供的 REAPER 桥接脚本"; return
@@ -2710,6 +3113,11 @@ final class SessionModel: ObservableObject {
         refreshReaperImportProgress()
         refreshTrackOperationResult()
         refreshPluginCatalog()
+        if pluginCatalogRefresh.isRefreshing,
+           pluginCatalogRefresh.hasTimedOut(at: Date(), limit: 15) {
+            pluginCatalogRefresh.fail("等待 REAPER 响应超时")
+            status = "插件目录刷新未完成：等待 REAPER 响应超时，请重试"
+        }
         let stateURL = AppPaths.bridgeDirectory.appendingPathComponent("state.txt")
         let heartbeatURL = AppPaths.bridgeDirectory.appendingPathComponent("heartbeat.txt")
         let heartbeat = (try? String(contentsOf: heartbeatURL, encoding: .utf8)).flatMap(TimeInterval.init)
@@ -2732,6 +3140,7 @@ final class SessionModel: ObservableObject {
             previousBridgeVersion = nil
             bridgeVersionBeforeLast = nil
             bridgeVersionChangeAt = nil
+            pluginCatalogRefresh.fail("REAPER 连接已断开")
             if bridgeNeedsRestart {
                 status = bridgeInstalled
                     ? "桥接脚本已更新，请在 REAPER 中运行后连接"
@@ -2759,6 +3168,7 @@ final class SessionModel: ObservableObject {
             var undoDescription = ""
             var redoDescription = ""
             var parsedMasterBus = MasterBusSnapshot()
+            var sendsBySource: [String: [TrackSendSnapshot]] = [:]
             for line in state.split(separator: "\n").map(String.init) {
                 let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map { Self.unescapeTSV(String($0)) }
                 if fields.first == "BRIDGE", fields.count >= 2 {
@@ -2787,7 +3197,7 @@ final class SessionModel: ObservableObject {
                         parentGUID: fields.count >= 15 && !fields[14].isEmpty ? fields[14] : nil,
                         routes: fields[11],
                         routeGUIDs: fields.count >= 14 ? fields[13].components(separatedBy: "\u{001F}").filter { !$0.isEmpty } : [],
-                        sendsToMaster: routeNames.contains("MASTER"),
+                        sendsToMaster: fields.count >= 18 ? fields[17] == "1" : routeNames.contains("MASTER"),
                         fxNames: fields.count >= 13
                             ? fields[12].components(separatedBy: "\u{001F}").filter { !$0.isEmpty }
                             : [],
@@ -2804,6 +3214,15 @@ final class SessionModel: ObservableObject {
                                                 depth: 0, parentGUID: nil, routes: fields[4], routeGUIDs: [],
                                                 sendsToMaster: fields[4].contains("MASTER"), fxNames: [],
                                                 fxEnabled: [], isSelected: false))
+                } else if let parsed = Self.trackSendSnapshot(from: fields) {
+                    sendsBySource[parsed.sourceGUID, default: []].append(parsed.send)
+                }
+            }
+            if !sendsBySource.isEmpty {
+                for trackIndex in tracks.indices {
+                    if let sends = sendsBySource[tracks[trackIndex].guid] {
+                        tracks[trackIndex].sends = sends.sorted { $0.index < $1.index }
+                    }
                 }
             }
             // Mix buses are top-level tracks. Imported children are depth > 0,
@@ -2829,6 +3248,9 @@ final class SessionModel: ObservableObject {
             previousBridgeVersion = bridgeVersion
             let versionsFlapping = bridgeVersionChangeAt.map { Date().timeIntervalSince($0) < 9 } ?? false
             bridgeNeedsRestart = !BridgeProtocol.isCompatible(bridgeVersion) || versionsFlapping
+            if bridgeNeedsRestart {
+                pluginCatalogRefresh.fail("桥接脚本需要重启或版本不兼容")
+            }
             if versionsFlapping {
                 status = "检测到多个桥接脚本实例（版本号 \(bridgeVersion) 与旧实例交替写入）；请在 REAPER 的 Action List 中终止旧的 ReaperPrep 实例"
             } else if !BridgeProtocol.isCompatible(bridgeVersion) {
@@ -2967,22 +3389,70 @@ final class SessionModel: ObservableObject {
         pluginVendorDisplayNames[plugin.id] ?? plugin.vendorDisplayName
     }
 
+    /// Parses a complete catalog written by the bridge. The header carries the
+    /// protocol version, optional request ID and the expected plugin count.
+    /// Anything malformed, truncated or from another protocol is rejected so a
+    /// stale partial file can never replace a good in-memory catalog.
+    static func parsePluginCatalog(_ contents: String) -> (
+        plugins: [PluginSnapshot], requestID: String?, count: Int
+    )? {
+        let lines = contents.split(separator: "\n", omittingEmptySubsequences: false)
+        guard let first = lines.first else { return nil }
+        let headerLine = first.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+        let header = headerLine.split(separator: "\t", omittingEmptySubsequences: false).map { Self.unescapeTSV(String($0)) }
+        guard header.count >= 4,
+              header[0] == "CATALOG",
+              Int(header[1]) == BridgeProtocol.current,
+              !header[2].isEmpty,
+              let declaredCount = Int(header[3]),
+              declaredCount >= 0 else { return nil }
+        var plugins: [PluginSnapshot] = []
+        plugins.reserveCapacity(declaredCount)
+        for line in lines.dropFirst() {
+            let value = line.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            if value.isEmpty { continue }
+            let fields = value.split(separator: "\t", omittingEmptySubsequences: false).map { Self.unescapeTSV(String($0)) }
+            guard fields.count >= 3, fields[0] == "PLUGIN", !fields[1].isEmpty, !fields[2].isEmpty else { return nil }
+            plugins.append(PluginSnapshot(fxName: fields[1], ident: fields[2]))
+        }
+        guard plugins.count == declaredCount else { return nil }
+        return (plugins, header[2] == "-" ? nil : header[2], declaredCount)
+    }
+
+    private func applyPluginCatalog(_ plugins: [PluginSnapshot]) {
+        let vendorNames = Dictionary(
+            plugins.map { ($0.id, $0.vendorDisplayName) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let index = PluginCatalogIndex(plugins: plugins, vendorNames: vendorNames)
+        if pluginCatalogIndex != index { pluginCatalogIndex = index }
+        if pluginVendorDisplayNames != vendorNames { pluginVendorDisplayNames = vendorNames }
+        if reaperPlugins != plugins { reaperPlugins = plugins }
+    }
+
     private func refreshPluginCatalog() {
         let url = AppPaths.bridgeDirectory.appendingPathComponent("plugin-catalog.tsv")
         guard let stamp = fileStamp(of: url), stamp != lastPluginCatalogStamp else { return }
         guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return }
         lastPluginCatalogStamp = stamp
-        let plugins = contents.split(separator: "\n").compactMap { line -> PluginSnapshot? in
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map { Self.unescapeTSV(String($0)) }
-            guard fields.first == "PLUGIN", fields.count >= 3, !fields[1].isEmpty else { return nil }
-            return PluginSnapshot(fxName: fields[1], ident: fields[2])
+        guard let catalog = Self.parsePluginCatalog(contents) else {
+            if pluginCatalogRefresh.isRefreshing {
+                pluginCatalogRefresh.fail("REAPER 返回的插件目录不完整或格式不兼容")
+                status = "插件目录刷新未完成：REAPER 返回的目录格式异常，请重试"
+            }
+            return
         }
-        if reaperPlugins != plugins {
-            reaperPlugins = plugins
-            pluginVendorDisplayNames = Dictionary(
-                plugins.map { ($0.id, $0.vendorDisplayName) },
-                uniquingKeysWith: { first, _ in first }
-            )
+        applyPluginCatalog(catalog.plugins)
+        let startedAt = pluginCatalogRefresh.startedAt
+        let elapsed = startedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+        if pluginCatalogRefresh.complete(
+            requestID: catalog.requestID,
+            count: catalog.count,
+            at: stamp.date
+        ) {
+            var text = "插件目录已同步：\(catalog.count) 个插件"
+            if elapsed >= 0.1 { text += " · \(String(format: "%.1f", elapsed)) 秒" }
+            status = text
         }
     }
 
@@ -3000,11 +3470,17 @@ final class SessionModel: ObservableObject {
 
     func requestPluginCatalogRefresh() {
         guard reaperReady, !bridgeNeedsRestart else { status = "请先连接并更新 REAPER 桥接脚本"; return }
+        guard !pluginCatalogRefresh.isRefreshing else { return }
         let requestURL = AppPaths.bridgeDirectory.appendingPathComponent("plugin-catalog-request.txt")
+        let requestID = UUID().uuidString
+        pluginCatalogRefresh.begin(requestID: requestID, at: Date())
         do {
-            try "REFRESH".write(to: requestURL, atomically: true, encoding: .utf8)
+            try "REFRESH\t\(requestID)".write(to: requestURL, atomically: true, encoding: .utf8)
             status = "正在刷新 REAPER 已扫描的插件目录…"
-        } catch { status = "无法刷新插件目录：\(error.localizedDescription)" }
+        } catch {
+            pluginCatalogRefresh.fail("无法写入刷新请求")
+            status = "无法刷新插件目录：\(error.localizedDescription)"
+        }
     }
 
     private func updateCPU() {
@@ -3050,6 +3526,40 @@ final class SessionModel: ObservableObject {
         var ambiguous: [String] = []
     }
 
+    struct ReaperImportPreflight {
+        struct GroupSummary: Identifiable, Equatable {
+            enum Status: Equatable { case existing, create, ambiguous, unassigned }
+
+            let id: String
+            let name: String
+            let assetCount: Int
+            let status: Status
+        }
+
+        struct AssetSummary: Identifiable, Equatable {
+            let id: UUID
+            let filename: String
+            let destination: String
+            let status: GroupSummary.Status
+        }
+
+        let assetCount: Int
+        let assignedCount: Int
+        let unassignedCount: Int
+        let existingBusCount: Int
+        let missingBusCount: Int
+        let ambiguousBusCount: Int
+        let newTrackCount: Int
+        let mixFolderCount: Int
+        let missingGroups: [String]
+        let ambiguousGroups: [String]
+        let groups: [GroupSummary]
+        let assets: [AssetSummary]
+
+        var canImport: Bool { !assets.isEmpty && ambiguousGroups.isEmpty }
+        var operationCount: Int { assetCount + mixFolderCount }
+    }
+
     private func importTargetPlan() -> ImportTargetPlan {
         let groupByID = Dictionary(groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let tracksByFoldedName = Dictionary(grouping: monitoredTracks.filter { $0.depth == 0 && $0.sendsToMaster }) {
@@ -3073,37 +3583,112 @@ final class SessionModel: ObservableObject {
         return plan
     }
 
+    private func orderedAssetsForImport() -> [AudioAsset] {
+        var groupOrder: [String: Int] = [:]
+        for (index, group) in groups.enumerated() where groupOrder[group.id] == nil {
+            groupOrder[group.id] = index
+        }
+        return assets.enumerated().sorted { lhs, rhs in
+            let left = groupOrder[lhs.element.tag] ?? Int.max
+            let right = groupOrder[rhs.element.tag] ?? Int.max
+            return left == right ? lhs.offset < rhs.offset : left < right
+        }.map(\.element)
+    }
+
+    var importPreflight: ReaperImportPreflight {
+        let plan = importTargetPlan()
+        let ordered = orderedAssetsForImport()
+        let missingNames = Set(plan.missing)
+        let ambiguousNames = Set(plan.ambiguous)
+        var summaries: [ReaperImportPreflight.GroupSummary] = []
+        for group in groups {
+            let assetCount = assets.filter { $0.tag == group.id }.count
+            guard assetCount > 0 else { continue }
+            let status: ReaperImportPreflight.GroupSummary.Status
+            if ambiguousNames.contains(group.name) {
+                status = .ambiguous
+            } else if missingNames.contains(group.name) {
+                status = .create
+            } else if plan.destinations[group.id] != nil {
+                status = .existing
+            } else {
+                status = .create
+            }
+            summaries.append(.init(
+                id: group.id,
+                name: group.name,
+                assetCount: assetCount,
+                status: status
+            ))
+        }
+        let unassigned = assets.filter { plan.groupByTag[$0.tag] == nil }
+        if !unassigned.isEmpty {
+            summaries.append(.init(
+                id: AudioAsset.unassignedTag,
+                name: "未分配素材",
+                assetCount: unassigned.count,
+                status: .unassigned
+            ))
+        }
+        let rows = ordered.map { asset -> ReaperImportPreflight.AssetSummary in
+            if let group = plan.groupByTag[asset.tag] {
+                let status: ReaperImportPreflight.GroupSummary.Status
+                if ambiguousNames.contains(group.name) {
+                    status = .ambiguous
+                } else if missingNames.contains(group.name) {
+                    status = .create
+                } else {
+                    status = .existing
+                }
+                return .init(id: asset.id, filename: asset.filename, destination: group.name, status: status)
+            }
+            return .init(
+                id: asset.id,
+                filename: asset.filename,
+                destination: "未分配素材",
+                status: .unassigned
+            )
+        }
+        return .init(
+            assetCount: assets.count,
+            assignedCount: assets.count - unassigned.count,
+            unassignedCount: unassigned.count,
+            existingBusCount: plan.destinations.count,
+            missingBusCount: plan.missing.count,
+            ambiguousBusCount: plan.ambiguous.count,
+            newTrackCount: unassigned.count + plan.missing.count,
+            mixFolderCount: plan.missing.count,
+            missingGroups: plan.missing,
+            ambiguousGroups: plan.ambiguous,
+            groups: summaries,
+            assets: rows
+        )
+    }
+
     /// Mix groups used by the current batch that do not exist in REAPER yet.
     var missingTargetGroupNames: [String] { importTargetPlan().missing }
 
     var ambiguousTargetGroupNames: [String] { importTargetPlan().ambiguous }
 
-    func sendToReaper() {
-        guard !isReaperImporting else { status = "REAPER 正在处理当前批次，请稍候"; return }
-        guard reaperReady, !assets.isEmpty else { status = "请先连接 REAPER 并导入音频"; return }
-        guard !bridgeNeedsRestart else { status = "请先更新并重新运行 REAPER 桥接脚本"; return }
+    @discardableResult
+    func sendToReaper() -> Bool {
+        guard !isReaperImporting else { status = "REAPER 正在处理当前批次，请稍候"; return false }
+        guard reaperReady, !assets.isEmpty else { status = "请先连接 REAPER 并导入音频"; return false }
+        guard !bridgeNeedsRestart else { status = "请先更新并重新运行 REAPER 桥接脚本"; return false }
         let plan = importTargetPlan()
         guard plan.ambiguous.isEmpty else {
             status = "REAPER 工程中有重名的目标轨道：\(plan.ambiguous.joined(separator: ", "))；请先改名后重试"
-            return
+            return false
         }
         let queueURL = AppPaths.bridgeDirectory.appendingPathComponent("queue.tsv")
-        guard !FileManager.default.fileExists(atPath: queueURL.path) else { status = "REAPER 还有一批素材待处理，请稍候"; return }
+        guard !FileManager.default.fileExists(atPath: queueURL.path) else { status = "REAPER 还有一批素材待处理，请稍候"; return false }
         do {
             try FileManager.default.createDirectory(at: AppPaths.bridgeDirectory, withIntermediateDirectories: true)
             let progressURL = AppPaths.bridgeDirectory.appendingPathComponent("import-progress.tsv")
             let resultURL = AppPaths.bridgeDirectory.appendingPathComponent("result.txt")
             try? FileManager.default.removeItem(at: progressURL)
             try? FileManager.default.removeItem(at: resultURL)
-            var groupOrder: [String: Int] = [:]
-            for (index, group) in groups.enumerated() where groupOrder[group.id] == nil {
-                groupOrder[group.id] = index
-            }
-            let orderedAssets = assets.enumerated().sorted { lhs, rhs in
-                let left = groupOrder[lhs.element.tag] ?? Int.max
-                let right = groupOrder[rhs.element.tag] ?? Int.max
-                return left == right ? lhs.offset < rhs.offset : left < right
-            }.map(\.element)
+            let orderedAssets = orderedAssetsForImport()
             let content = orderedAssets.map { asset in
                 let group = plan.groupByTag[asset.tag]
                 let destination: String
@@ -3118,7 +3703,8 @@ final class SessionModel: ObservableObject {
                 let trackName = asset.url.deletingPathExtension().lastPathComponent
                 return [asset.url.path, trackName, destination, String(asset.pan), label].map(Self.escapeTSV).joined(separator: "\t")
             }.joined(separator: "\n")
-            try content.write(to: queueURL, atomically: true, encoding: .utf8)
+            let queueContent = "JOB\t\(UUID().uuidString)\t\(orderedAssets.count)" + (content.isEmpty ? "" : "\n" + content)
+            try queueContent.write(to: queueURL, atomically: true, encoding: .utf8)
             let assignedCount = assets.filter { plan.groupByTag[$0.tag] != nil }.count
             let unassignedCount = assets.count - assignedCount
             isReaperImporting = true
@@ -3126,15 +3712,16 @@ final class SessionModel: ObservableObject {
             reaperImportCompleted = 0
             reaperImportTotal = assets.count
             reaperImportCurrentFile = ""
-            var statusText = "已发送 \(assets.count) 轨（未分配 \(unassignedCount) 轨"
+            var statusText = "已发送 \(assets.count) 轨（未分配素材 \(unassignedCount) 轨"
             if !plan.missing.isEmpty { statusText += "；将自动新建 \(plan.missing.count) 个 Mix 轨道" }
             statusText += "）；等待 REAPER 开始导入"
             status = statusText
-            var activity = "已发送 \(assets.count) 条，未分配 \(unassignedCount) 条"
+            var activity = "已发送 \(assets.count) 条，未分配素材 \(unassignedCount) 条"
             if !plan.missing.isEmpty { activity += "，新建 \(plan.missing.count) 个 Mix" }
             recentActivity.insert("\(Date.now.formatted(date: .omitted, time: .shortened))  \(activity)", at: 0)
             recentActivity = Array(recentActivity.prefix(6))
-        } catch { status = "无法发送到 REAPER：\(error.localizedDescription)" }
+            return true
+        } catch { status = "无法发送到 REAPER：\(error.localizedDescription)"; return false }
     }
 
     @discardableResult
@@ -3150,15 +3737,17 @@ final class SessionModel: ObservableObject {
         do {
             try FileManager.default.createDirectory(at: AppPaths.bridgeDirectory, withIntermediateDirectories: true)
             try? FileManager.default.removeItem(at: resultURL)
-            try operations.map { $0.encoded() }.joined(separator: "\n").write(to: queueURL, atomically: true, encoding: .utf8)
+            let queueContent = "JOB\t\(UUID().uuidString)\t\(operations.count)\n" + operations.map { $0.encoded() }.joined(separator: "\n")
+            try queueContent.write(to: queueURL, atomically: true, encoding: .utf8)
             let title = operationTitle(for: operations)
             let guids = operations.compactMap { command -> String? in
                 switch command {
                 case let .rename(guid, _), let .color(guid, _, _, _), let .clearColor(guid),
-                     let .addFX(guid, _, _), let .moveFX(guid, _, _), let .removeFX(guid, _),
-                     let .setFXEnabled(guid, _, _), let .selectTrack(guid), let .masterSend(guid, _),
+                     let .addFX(guid, _, _), let .moveFX(guid, _, _, _), let .removeFX(guid, _, _),
+                     let .setFXEnabled(guid, _, _, _), let .selectTrack(guid), let .masterSend(guid, _),
                      let .deleteTrack(guid), let .unfolder(guid), let .clearSends(guid),
-                     let .sendRoute(guid, _, _): return guid
+                     let .sendRoute(guid, _, _), let .setSend(guid, _, _, _, _, _, _, _),
+                     let .removeSend(guid, _, _): return guid
                 case .undo, .redo, .insertTrack, .createFolder,
                      .addMasterFX, .moveMasterFX, .removeMasterFX, .setMasterFXEnabled:
                     return nil
@@ -3166,6 +3755,8 @@ final class SessionModel: ObservableObject {
             }
             let routeTargets = operations.compactMap { command -> String? in
                 if case let .sendRoute(_, destinationGUID, _) = command { return destinationGUID }
+                if case let .setSend(_, destinationGUID, _, _, _, _, _, _) = command { return destinationGUID }
+                if case let .removeSend(_, destinationGUID, _) = command { return destinationGUID }
                 return nil
             }
             let selectionOnly = operations.allSatisfy { command in
@@ -3228,6 +3819,8 @@ final class SessionModel: ObservableObject {
             case .unfolder: return "取消文件夹"
             case .sendRoute, .masterSend: return "调整路由"
             case .clearSends: return "清空显式发送"
+            case .setSend: return "调整发送"
+            case .removeSend: return "移除发送"
             case .undo: return "撤销操作"
             case .redo: return "重做操作"
             }

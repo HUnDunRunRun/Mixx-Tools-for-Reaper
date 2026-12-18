@@ -94,6 +94,62 @@ enum TrackColorHistory {
     }
 }
 
+enum MaterialCheckSeverity: String, Hashable, Sendable {
+    case warning
+    case info
+}
+
+enum MaterialCheckKind: String, Hashable, Sendable {
+    case sampleRate
+    case durationSpread
+    case silence
+    case clipping
+    case truePeak
+    case unpairedChannels
+    case mixedChannels
+}
+
+struct MaterialCheckFinding: Identifiable, Hashable, Sendable {
+    let kind: MaterialCheckKind
+    let severity: MaterialCheckSeverity
+    let title: String
+    let detail: String
+    let assetIDs: [UUID]
+
+    var id: String { kind.rawValue }
+}
+
+struct MaterialDuplicateGroup: Identifiable, Hashable, Sendable {
+    let contentHash: String
+    let assetIDs: [UUID]
+
+    var id: String { contentHash }
+    var assetCount: Int { assetIDs.count }
+}
+
+enum MaterialDuplicateGrouping {
+    /// Groups assets by content hash while preserving the asset list order
+    /// inside each group and the first-seen order between groups.
+    static func groups(from hashes: [UUID: String], orderedIDs: [UUID]) -> [MaterialDuplicateGroup] {
+        var byHash: [String: [UUID]] = [:]
+        var firstIndex: [String: Int] = [:]
+        var seen: Set<UUID> = []
+        for (index, id) in orderedIDs.enumerated() where seen.insert(id).inserted {
+            guard let hash = hashes[id] else { continue }
+            if firstIndex[hash] == nil { firstIndex[hash] = index }
+            byHash[hash, default: []].append(id)
+        }
+        return byHash.compactMap { hash, ids in
+            ids.count > 1 ? MaterialDuplicateGroup(contentHash: hash, assetIDs: ids) : nil
+        }.sorted { lhs, rhs in
+            if lhs.assetIDs.count != rhs.assetIDs.count {
+                return lhs.assetIDs.count > rhs.assetIDs.count
+            }
+            return (firstIndex[lhs.contentHash] ?? Int.max) < (firstIndex[rhs.contentHash] ?? Int.max)
+        }
+    }
+}
+
 enum AudioTagCategory: String, CaseIterable, Sendable {
     case overhead, kick, snare, tom, cymbal, room, fx, bass, guitar, acousticGuitar
     case keys, piano, synth, strings, horns, vocals, backingVocals, drums, percussion
@@ -323,6 +379,197 @@ struct AudioTagRule: Identifiable, Codable, Hashable, Sendable {
     var keyword: String
     var group: String
     var enabled = true
+}
+
+/// Confidence attached to an automatic MIX match. This is a rule-based
+/// explanation of the evidence, not a statistical probability.
+enum AudioMatchConfidence: String, Equatable, Sendable {
+    case rule
+    case high
+    case medium
+    case low
+
+    var title: String {
+        switch self {
+        case .rule: return "规则匹配"
+        case .high: return "高吻合"
+        case .medium: return "中吻合"
+        case .low: return "低吻合"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .rule: return "规则"
+        case .high: return "高"
+        case .medium: return "中"
+        case .low: return "低"
+        }
+    }
+
+    /// Number of illuminated bars in the confidence signal indicator.
+    var signalBars: Int {
+        switch self {
+        case .rule: return 0
+        case .high: return 3
+        case .medium: return 2
+        case .low: return 1
+        }
+    }
+}
+
+struct AudioMatchEvidence: Equatable, Sendable {
+    var ruleKeyword: String?
+    var hasReaperGroup = false
+    var hasCanonicalName = false
+    var specificTokenMatches: [String] = []
+    var genericTokenMatches: [String] = []
+    var tiedGroupNames: [String] = []
+
+    var strongEvidenceCount: Int {
+        (hasReaperGroup ? 1 : 0)
+            + (hasCanonicalName ? 1 : 0)
+            + (specificTokenMatches.isEmpty ? 0 : 1)
+    }
+
+    /// Short, user-facing explanation used by tooltips, inspector text and
+    /// VoiceOver values. It intentionally avoids percentages.
+    var reasonText: String {
+        if let ruleKeyword {
+            return "命中标签规则“\(ruleKeyword)”"
+        }
+        var parts: [String] = []
+        if hasReaperGroup { parts.append("REAPER 中已有该 MIX") }
+        if hasCanonicalName { parts.append("MIX 名称符合标准名称") }
+        if !specificTokenMatches.isEmpty {
+            parts.append("专属关键词重合 \(specificTokenMatches.count) 个（\(specificTokenMatches.joined(separator: "、"))）")
+        }
+        if !genericTokenMatches.isEmpty {
+            parts.append("通用效果词重合 \(genericTokenMatches.count) 个（\(genericTokenMatches.joined(separator: "、"))）")
+        }
+        if parts.isEmpty {
+            parts.append("未命中 REAPER 分组、标准名称或关键词")
+        }
+        if tiedGroupNames.count > 1 {
+            parts.append("最高分并列：\(tiedGroupNames.joined(separator: "、"))；沿用原有顺序选择")
+        }
+        return parts.joined(separator: "；")
+    }
+}
+
+struct AudioMatchResult: Equatable, Sendable {
+    let groupID: String
+    let groupName: String
+    let confidence: AudioMatchConfidence
+    let evidence: AudioMatchEvidence
+}
+
+/// Pure automatic-MIX resolver shared by SessionModel and the UI. It preserves
+/// the historical assignment order while exposing the evidence behind it.
+enum AudioTagMatcher {
+    static let legacyGroupAliases: [String: String] = [
+        "OH MIX": "OVERHEAD MIX",
+        "A PIANO MIX": "ACOUSTIC PIANO MIX",
+        "ROOM MIX": "DR ROOM MIX"
+    ]
+
+    private static let genericEffectTokens: Set<String> = ["fx", "fxs", "sfx", "effect", "effects"]
+
+    static func resolveGroupID(_ id: String, in groups: [MixGroup]) -> String? {
+        if groups.contains(where: { $0.id == id }) { return id }
+        if let canonical = legacyGroupAliases[id], groups.contains(where: { $0.id == canonical }) {
+            return canonical
+        }
+        return nil
+    }
+
+    static func resolve(filename: String,
+                        rules: [AudioTagRule],
+                        groups: [MixGroup],
+                        detectedReaperMixNames: Set<String>) -> AudioMatchResult? {
+        let folded = filename.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+        let matchingRule = rules.first(where: {
+            $0.enabled && folded.localizedCaseInsensitiveContains($0.keyword)
+        })
+        if let rule = matchingRule,
+           let id = resolveGroupID(rule.group, in: groups),
+           let group = groups.first(where: { $0.id == id }) {
+            let evidence = AudioMatchEvidence(ruleKeyword: rule.keyword)
+            return AudioMatchResult(groupID: group.id, groupName: group.name, confidence: .rule, evidence: evidence)
+        }
+
+        guard let category = AudioAsset.tagCategory(for: filename) else { return nil }
+        let candidates = groups.enumerated().filter {
+            groupCategory($0.element) == category
+        }
+        guard !candidates.isEmpty else { return nil }
+        let fileTokens = AudioAsset.matchTokens(filename)
+
+        func score(_ group: MixGroup) -> Int {
+            var value = 0
+            if detectedReaperMixNames.contains(where: { MixGroupName.same($0, group.name) }) {
+                value += 10
+            }
+            if group.id == category.canonicalGroupName {
+                value += 3
+            }
+            for token in fileTokens.intersection(AudioAsset.matchTokens(group.name)) {
+                value += genericEffectTokens.contains(token) ? 1 : 4
+            }
+            return value
+        }
+
+        var bestScore = Int.min
+        var top: [(group: MixGroup, score: Int)] = []
+        for candidate in candidates {
+            let value = score(candidate.element)
+            if top.isEmpty || value > bestScore {
+                bestScore = value
+                top = [(candidate.element, value)]
+            } else if value == bestScore {
+                top.append((candidate.element, value))
+            }
+        }
+        guard let chosen = top.first else { return nil }
+
+        let shared = fileTokens.intersection(AudioAsset.matchTokens(chosen.group.name))
+        let specific = shared.filter { !genericEffectTokens.contains($0) }.sorted()
+        let generic = shared.filter { genericEffectTokens.contains($0) }.sorted()
+        let hasReaper = detectedReaperMixNames.contains {
+            MixGroupName.same($0, chosen.group.name)
+        }
+        let hasCanonical = MixGroupName.same(chosen.group.name, category.canonicalGroupName)
+        let tiedNames = top.count > 1 ? top.map(\.group.name) : []
+        let evidence = AudioMatchEvidence(
+            ruleKeyword: nil,
+            hasReaperGroup: hasReaper,
+            hasCanonicalName: hasCanonical,
+            specificTokenMatches: specific,
+            genericTokenMatches: generic,
+            tiedGroupNames: tiedNames
+        )
+
+        let confidence: AudioMatchConfidence
+        if !tiedNames.isEmpty {
+            confidence = .low
+        } else if evidence.strongEvidenceCount >= 2 {
+            confidence = .high
+        } else if evidence.strongEvidenceCount == 1 {
+            confidence = .medium
+        } else {
+            confidence = .low
+        }
+        return AudioMatchResult(
+            groupID: chosen.group.id,
+            groupName: chosen.group.name,
+            confidence: confidence,
+            evidence: evidence
+        )
+    }
+
+    private static func groupCategory(_ group: MixGroup) -> AudioTagCategory? {
+        AudioAsset.groupCategory(group.name) ?? AudioAsset.groupCategory(group.id)
+    }
 }
 
 enum TagAssignmentSource: String, Codable, CaseIterable, Sendable {
@@ -797,7 +1044,13 @@ enum LRAutoPairer {
     }
 
     static func unpairedSideFiles(_ assets: [AudioAsset]) -> [String] {
-        var candidates: [String: [PairSide: String]] = [:]
+        unpairedSideAssets(assets).map(\.baseName).sorted()
+    }
+
+    /// Same detection as `unpairedSideFiles`, but returns the source assets
+    /// so checks can navigate back to the material list by stable ID.
+    static func unpairedSideAssets(_ assets: [AudioAsset]) -> [AudioAsset] {
+        var candidates: [String: [PairSide: AudioAsset]] = [:]
         for asset in assets where asset.isMono && asset.pairID == nil {
             let base = asset.url.deletingPathExtension().lastPathComponent
             let range = NSRange(base.startIndex..., in: base)
@@ -807,11 +1060,125 @@ enum LRAutoPairer {
                   let side = sideForToken(String(base[sideRange])) else { continue }
             let remainder = String(base[..<fullRange.lowerBound]) + " " + String(base[fullRange.upperBound...])
             guard let key = pairingKey(remainder) else { continue }
-            if candidates[key]?[side] == nil { candidates[key, default: [:]][side] = base }
+            if candidates[key]?[side] == nil { candidates[key, default: [:]][side] = asset }
         }
         return candidates.values.compactMap { sides in
             sides.count == 1 ? sides.values.first : nil
-        }.sorted()
+        }.sorted {
+            $0.filename.localizedCaseInsensitiveCompare($1.filename) == .orderedAscending
+        }
+    }
+}
+
+enum MaterialCheckBuilder {
+    static func findings(for assets: [AudioAsset]) -> [MaterialCheckFinding] {
+        guard !assets.isEmpty else { return [] }
+        var findings: [MaterialCheckFinding] = []
+
+        let rates = Set(assets.map { Int($0.sampleRate.rounded()) })
+        if rates.count > 1 {
+            let labels = rates.sorted().map { "\($0) Hz" }.joined(separator: " / ")
+            findings.append(
+                MaterialCheckFinding(
+                    kind: .sampleRate,
+                    severity: .warning,
+                    title: "采样率不统一",
+                    detail: "发现 \(rates.count) 种采样率：\(labels)。",
+                    assetIDs: assets.map(\.id)
+                )
+            )
+        }
+
+        let shortest = assets.min { $0.duration < $1.duration }
+        let longest = assets.max { $0.duration < $1.duration }
+        if let shortest, let longest, longest.duration - shortest.duration > 0.5 {
+            let extremeIDs = Set(
+                assets.filter {
+                    abs($0.duration - shortest.duration) < 0.0001
+                        || abs($0.duration - longest.duration) < 0.0001
+                }.map(\.id)
+            )
+            findings.append(
+                MaterialCheckFinding(
+                    kind: .durationSpread,
+                    severity: .info,
+                    title: "音频时长差异较大",
+                    detail: "最短 \(formattedTime(shortest.duration))，最长 \(formattedTime(longest.duration))；请确认分轨起点与尾音。",
+                    assetIDs: assets.filter { extremeIDs.contains($0.id) }.map(\.id)
+                )
+            )
+        }
+
+        let silent = assets.filter { $0.peakAmplitude < 0.0005 }
+        if !silent.isEmpty {
+            findings.append(
+                MaterialCheckFinding(
+                    kind: .silence,
+                    severity: .warning,
+                    title: "疑似静音文件",
+                    detail: "共 \(silent.count) 条，峰值低于 -66 dBFS。",
+                    assetIDs: silent.map(\.id)
+                )
+            )
+        }
+
+        let clipped = assets.filter { $0.peakAmplitude >= 0.999 }
+        if !clipped.isEmpty {
+            findings.append(
+                MaterialCheckFinding(
+                    kind: .clipping,
+                    severity: .warning,
+                    title: "峰值接近数字满刻度",
+                    detail: "共 \(clipped.count) 条，采样峰值不低于 0.999。",
+                    assetIDs: clipped.map(\.id)
+                )
+            )
+        }
+
+        let truePeakClipped = assets.filter { ($0.truePeakDBTP ?? -120) > -0.1 }
+        if !truePeakClipped.isEmpty {
+            findings.append(
+                MaterialCheckFinding(
+                    kind: .truePeak,
+                    severity: .warning,
+                    title: "真峰值接近 0 dBTP",
+                    detail: "共 \(truePeakClipped.count) 条，4x 过采样真峰值高于 -0.1 dBTP。",
+                    assetIDs: truePeakClipped.map(\.id)
+                )
+            )
+        }
+
+        let unpaired = LRAutoPairer.unpairedSideAssets(assets)
+        if !unpaired.isEmpty {
+            findings.append(
+                MaterialCheckFinding(
+                    kind: .unpairedChannels,
+                    severity: .warning,
+                    title: "疑似未配对的 L/R 分轨",
+                    detail: "共 \(unpaired.count) 条带 L/R 标记的单声道文件没有找到对应声道。",
+                    assetIDs: unpaired.map(\.id)
+                )
+            )
+        }
+
+        let monoCount = assets.filter { $0.channels == 1 }.count
+        if monoCount > 0 && monoCount < assets.count {
+            findings.append(
+                MaterialCheckFinding(
+                    kind: .mixedChannels,
+                    severity: .info,
+                    title: "单声道与多声道素材混合",
+                    detail: "共 \(monoCount) 条单声道、\(assets.count - monoCount) 条多声道文件；确认这是预期的分轨格式。",
+                    assetIDs: assets.map(\.id)
+                )
+            )
+        }
+        return findings
+    }
+
+    private static func formattedTime(_ seconds: TimeInterval) -> String {
+        let total = Int(seconds.rounded(.down))
+        return String(format: "%02d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60)
     }
 }
 
@@ -841,10 +1208,85 @@ enum AppPaths {
 }
 
 enum BridgeProtocol {
-    static let current = 10
+    static let current = 14
 
     static func isCompatible(_ version: Int) -> Bool {
         version == current
+    }
+}
+
+/// Tracks the lifecycle of an app-initiated plugin-catalog refresh. The bridge
+/// echoes the request identifier into the catalog header so completion can be
+/// matched without assuming that any newly written catalog answers our click.
+struct PluginCatalogRefreshState: Equatable, Sendable {
+    enum Phase: Equatable, Sendable {
+        case idle
+        case refreshing
+        case succeeded
+        case failed
+    }
+
+    var phase: Phase = .idle
+    var requestID: String?
+    var startedAt: Date?
+    var lastSyncedAt: Date?
+    var pluginCount = 0
+    var errorMessage: String?
+
+    var isRefreshing: Bool { phase == .refreshing }
+
+    mutating func begin(requestID: String, at date: Date) {
+        self.requestID = requestID
+        startedAt = date
+        phase = .refreshing
+        errorMessage = nil
+    }
+
+    mutating func noteCatalog(count: Int, at date: Date) {
+        pluginCount = count
+        lastSyncedAt = date
+        if phase == .failed {
+            phase = .succeeded
+            requestID = nil
+            startedAt = nil
+            errorMessage = nil
+        }
+    }
+
+    /// Records the catalog's count/time for every valid catalog load and
+    /// reports whether this load completes the pending request.
+    @discardableResult
+    mutating func complete(requestID: String?, count: Int, at date: Date) -> Bool {
+        noteCatalog(count: count, at: date)
+        guard phase == .refreshing,
+              let pendingID = self.requestID,
+              pendingID == requestID else { return false }
+        phase = .succeeded
+        self.requestID = nil
+        startedAt = nil
+        errorMessage = nil
+        return true
+    }
+
+    mutating func fail(_ message: String) {
+        guard phase == .refreshing else { return }
+        phase = .failed
+        requestID = nil
+        startedAt = nil
+        errorMessage = message
+    }
+
+    mutating func cancel() {
+        guard phase == .refreshing else { return }
+        phase = .idle
+        requestID = nil
+        startedAt = nil
+        errorMessage = nil
+    }
+
+    func hasTimedOut(at date: Date, limit: TimeInterval) -> Bool {
+        guard phase == .refreshing, let startedAt else { return false }
+        return date.timeIntervalSince(startedAt) >= limit
     }
 }
 
@@ -878,6 +1320,17 @@ enum RoutingGraph {
             return false
         }
         return graph.keys.contains { visit($0) }
+    }
+
+    static func firstCycleTrack(in graph: [String: Set<String>], order: [String]) -> String? {
+        for track in order {
+            for destination in graph[track] ?? [] {
+                if RouteBatchPlanner.reaches(from: destination, to: track, in: graph) {
+                    return track
+                }
+            }
+        }
+        return nil
     }
 }
 
